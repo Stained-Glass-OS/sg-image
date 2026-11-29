@@ -361,6 +361,11 @@ if [[ "$SCENARIO" == blank ]]; then
             > "$ARTIFACTS/live-session-check.log" 2>&1; then
         pass "'Try Stained Glass OS' signs in to a working live desktop"
     else fail "the live desktop's session check: $(tail -5 "$ARTIFACTS/live-session-check.log")"; fi
+    # the live account's profile: its own home, the usual folders, Firefox makes
+    # its profile there and starts (i0708)
+    out=$(ssh_guest "sh -s live" < "$HERE/test/profile-check.sh" 2>&1)
+    echo "$out"
+    echo "$out" | grep -q '^PASS  Firefox starts' && ! echo "$out" | grep -q '^FAIL' || RC=1
     # The live session's windows, as the live user: "TITLE PID" for each
     # window inside the desktop, the topmost first.
     ssh_guest "cat > /tmp/sg-gate-windows.sh" <<'EOS'

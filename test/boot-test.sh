@@ -483,6 +483,12 @@ case "$st" in
     "install ok installed "*firefox*) echo "PASS  Firefox comes installed and opens links ($st)" ;;
     *) echo "FAIL  Firefox by default: $st"; RC=1 ;;
 esac
+# ...and the signed-in account has a profile to run it in: its own home, the
+# usual folders, Firefox makes its profile there (i0708: the lab account's home
+# was the SYSTEM account's /var/lib/stained-glass, and Firefox refused it)
+out=$(ssh_guest "sh -s $LOGIN_USER" < "$HERE/test/profile-check.sh" 2>&1)
+echo "$out"
+echo "$out" | grep -q '^PASS  Firefox starts' && ! echo "$out" | grep -q '^FAIL' || RC=1
 
 # An administrator reads the system journal (sg-session 0.1.0-169: sg-admins
 # gets the journal's ACL, as adm and wheel do; before, an administrator's
