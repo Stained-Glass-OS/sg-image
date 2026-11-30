@@ -55,3 +55,21 @@ freesoft.page, www.freesoft.page {
 		file_server
 	}
 }
+
+# The connectivity probe (wine-sg 8750): Stained Glass machines ask
+# http://freesoft.page/connecttest.txt whether a network reaches the internet,
+# as Windows asks www.msftconnecttest.com -- over plain HTTP, so that a captive
+# portal's redirect shows instead. The file is the website's (stained-glass
+# site/build.py). Only it is served over HTTP; everything else still goes to
+# HTTPS (this block replaces Caddy's automatic redirect for the host, so it
+# redirects itself). Nothing is logged: the block has no log.
+http://freesoft.page {
+	handle /connecttest.txt {
+		header Cache-Control "no-cache, no-store, must-revalidate"
+		root * /srv/www
+		file_server
+	}
+	handle {
+		redir https://{host}{uri} 308
+	}
+}
