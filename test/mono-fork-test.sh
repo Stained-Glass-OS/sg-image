@@ -85,6 +85,10 @@
 #     through its IDispatch (methods, properties, named arguments, [DISPID=n],
 #     the object's own errors), and C# "dynamic" on COM objects (Mesen's
 #     WScript.Shell CreateShortcut; mono-0031, corefx-0004);
+#   - (sg42) the IDispatch of a ClassInterface None class is its default dual
+#     interface (UltraSearch), an Exception goes to COM as an interface,
+#     RuntimeModule.RuntimeType, Graphics.GetNearestColor (mRemoteNG's property
+#     grid; mono-0037);
 #   - (sg39) a class whose fields or virtual method signatures name the types
 #     of an assembly that is not there loads, as on the CLR (Playnite 10's
 #     PowerShellRuntime without System.Management.Automation; mono-0036);
@@ -2662,5 +2666,84 @@ else
     [ "$(v valuetype)" = TypeLoadException ] \
         && pass "a field of a missing value type still fails its class, as on the CLR" \
         || fail "missing value type field: '$(v valuetype)'"
+fi
+# (sg42) mono-0037 (apps13): the IDispatch of a ClassInterfaceType.None class is its default dual
+# interface (UltraSearch's Delphi host called the factory's methods on the IDispatch ObjectHandle.Unwrap
+# gave it: call to address 0); an Exception in a COM signature is an interface (Jam.Interop's
+# exception wrapper: MarshalDirectiveException); RuntimeModule.RuntimeType (Jam.Interop runs module
+# initializers through it); Graphics.GetNearestColor gives the colour back (every WinForms PropertyGrid
+# painted category rows and labels black: mRemoteNG). sg41 fails all four (its dispatchdual line
+# crashes, so it comes last).
+mkdir -p "$C/sg42"
+cat > "$C/sg42/sg42.cs" <<'CS'
+// (sg42) apps13: COM and reflection paths UltraSearch's Jam.Interop and mRemoteNG take.
+using System; using System.Reflection; using System.Runtime.InteropServices; using System.Drawing;
+[ComVisible(true), Guid("6C7E0C5A-2B1F-4E3B-9C55-3F0A6A1D4E01")]
+public interface IAdder { int Add(int a, int b); }            // dual by default, as IJamCOMObjectFactory
+[ComVisible(true), Guid("6C7E0C5A-2B1F-4E3B-9C55-3F0A6A1D4E02"), ClassInterface(ClassInterfaceType.None), ComDefaultInterface(typeof(IAdder))]
+public class Adder : IAdder { public int Add(int a, int b) { return a + b; } }
+[ComVisible(true), Guid("6C7E0C5A-2B1F-4E3B-9C55-3F0A6A1D4E03"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IUnkOnly { int Add(int a, int b); }
+[ComVisible(true), Guid("6C7E0C5A-2B1F-4E3B-9C55-3F0A6A1D4E04"), ClassInterface(ClassInterfaceType.None)]
+public class UnkOnly : IUnkOnly { public int Add(int a, int b) { return a - b; } }
+[ComVisible(true), Guid("6C7E0C5A-2B1F-4E3B-9C55-3F0A6A1D4E05")]
+public interface IExcHolder { Exception Original { get; } }   // as IDotNetCOMExceptionWrapper.OriginalException
+[ComVisible(true), Guid("6C7E0C5A-2B1F-4E3B-9C55-3F0A6A1D4E06"), ClassInterface(ClassInterfaceType.None)]
+public class ExcHolder : IExcHolder { public Exception Original { get { return new InvalidOperationException("boom"); } } }
+class P {
+  [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int AddFn(IntPtr self, int a, int b, out int r);
+  [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int GetPtrFn(IntPtr self, out IntPtr r);
+  static IntPtr Slot(IntPtr itf, int n) { return Marshal.ReadIntPtr(Marshal.ReadIntPtr(itf), n * IntPtr.Size); }
+  static void Main() {
+    try {   // the dual interface pointer still answers IDispatch's Invoke by name (late-bound)
+      object o = new Adder(); 
+      IntPtr disp = Marshal.GetIDispatchForObject(o); object back = Marshal.GetObjectForIUnknown(disp);
+      Console.WriteLine("dispatchsame=" + (back == o));
+    } catch (Exception e) { Console.WriteLine("dispatchsame=" + e.GetType().Name); }
+    try {   // an IUnknown-only default interface keeps the plain IDispatch
+      IntPtr disp = Marshal.GetIDispatchForObject(new UnkOnly());
+      Console.WriteLine("dispatchunk=" + (disp != IntPtr.Zero ? "ok" : "null"));
+    } catch (Exception e) { Console.WriteLine("dispatchunk=" + e.GetType().Name); }
+    try {   // System.Exception in a COM signature goes out as an interface, as .NET's _Exception
+      IntPtr itf = Marshal.GetComInterfaceForObject(new ExcHolder(), typeof(IExcHolder));
+      IntPtr p = IntPtr.Zero; int hr = ((GetPtrFn)Marshal.GetDelegateForFunctionPointer(Slot(itf, 7), typeof(GetPtrFn)))(itf, out p);
+      object ex = hr == 0 && p != IntPtr.Zero ? Marshal.GetObjectForIUnknown(p) : null;
+      Console.WriteLine("comexception=" + hr.ToString("X") + ":" + (ex is InvalidOperationException ? ((Exception)ex).Message : "none"));
+    } catch (Exception e) { Console.WriteLine("comexception=" + e.GetType().Name); }
+    try {   // .NET Framework's internal RuntimeModule.RuntimeType (Jam.Interop runs module initializers through it)
+      Module m = typeof(P).Module;
+      PropertyInfo pi = m.GetType().GetProperty("RuntimeType", BindingFlags.NonPublic | BindingFlags.Instance);
+      object t = pi == null ? null : pi.GetValue(m, null);
+      Console.WriteLine("moduletype=" + (pi == null ? "noprop" : t == null ? "null" : ((Type)t).Name));
+    } catch (Exception e) { Console.WriteLine("moduletype=" + e.GetType().Name); }
+    try {   // Graphics.GetNearestColor gives the colour back on a 32-bit surface (WinForms PropertyGrid)
+      using (var bmp = new Bitmap(4, 4)) using (var g = Graphics.FromImage(bmp)) {
+        Color c = g.GetNearestColor(Color.FromArgb(255, 10, 200, 30));
+        Console.WriteLine("nearest=" + c.ToArgb().ToString("X8"));
+      }
+    } catch (Exception e) { Console.WriteLine("nearest=" + e.GetType().Name); }
+    try {   // (last: Mono before sg42 calls a slot past its 7-slot vtable) the IDispatch of a ClassInterfaceType.None class is its default dual interface: slot 7 = Add
+      IntPtr disp = Marshal.GetIDispatchForObject(new Adder());
+      IntPtr s7 = Slot(disp, 7);
+      if (s7 == IntPtr.Zero) Console.WriteLine("dispatchdual=null");
+      else { int r; int hr = ((AddFn)Marshal.GetDelegateForFunctionPointer(s7, typeof(AddFn)))(disp, 2, 3, out r); Console.WriteLine("dispatchdual=" + hr + ":" + r); }
+    } catch (Exception e) { Console.WriteLine("dispatchdual=" + e.GetType().Name); }
+  }
+}
+CS
+(cd "$C/sg42" && timeout 300 "$WINE" "$mcs" -r:System.Drawing.dll -out:sg42.exe sg42.cs >"$T/mcs42.out" 2>&1)
+if [ ! -f "$C/sg42/sg42.exe" ]; then
+    fail "the sg42 probe did not compile: $(cat "$T/mcs42.out")"
+else
+    out=$(cd "$C/sg42" && timeout -s KILL 120 "$WINE" sg42.exe 2>&1 | tr -d '\r')
+    [ "$(v dispatchdual)" = "0:5" ] && [ "$(v dispatchsame)" = True ] && [ "$(v dispatchunk)" = ok ] \
+        && pass "the IDispatch of a ClassInterface None class is its default dual interface (UltraSearch)" \
+        || fail "default dual IDispatch: slot7 '$(v dispatchdual)' same '$(v dispatchsame)' unk '$(v dispatchunk)' (sg41: crash)"
+    [ "$(v comexception)" = "0:boom" ] && pass "an Exception goes to COM as an interface (Jam.Interop's exception wrapper)" \
+        || fail "Exception through COM: '$(v comexception)' (sg41: 80131535 MarshalDirectiveException)"
+    [ "$(v moduletype)" = "<Module>" ] && pass "RuntimeModule.RuntimeType is the module's <Module> type" \
+        || fail "Module.RuntimeType: '$(v moduletype)' (sg41: noprop)"
+    [ "$(v nearest)" = FF0AC81E ] && pass "Graphics.GetNearestColor gives the colour back (PropertyGrid)" \
+        || fail "GetNearestColor: '$(v nearest)' (sg41: 00000000)"
 fi
 exit $RC

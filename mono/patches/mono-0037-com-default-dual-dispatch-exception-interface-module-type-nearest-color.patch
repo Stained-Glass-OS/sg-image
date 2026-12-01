@@ -1,0 +1,154 @@
+diff -ruN a/mcs/class/corlib/System.Reflection/RuntimeModule.cs b/mcs/class/corlib/System.Reflection/RuntimeModule.cs
+--- a/mcs/class/corlib/System.Reflection/RuntimeModule.cs	2026-11-30 16:21:52.501828131 -0800
++++ b/mcs/class/corlib/System.Reflection/RuntimeModule.cs	2026-11-30 16:21:52.489828195 -0800
+@@ -404,6 +404,15 @@
+ 		[MethodImplAttribute (MethodImplOptions.InternalCall)]
+ 		internal static extern Type GetGlobalType (IntPtr module);
+ 
++		// .NET Framework's internal RuntimeModule.RuntimeType, the module's <Module> type. Programs
++		// reach it by reflection to run a module initializer (UltraSearch's Jam.Interop runs
++		// LicenseManager.exe's, which installs the resolver of its embedded assemblies).
++		internal RuntimeType RuntimeType {
++			get {
++				return GetGlobalType (_impl) as RuntimeType;
++			}
++		}
++
+ 		[MethodImplAttribute (MethodImplOptions.InternalCall)]
+ 		internal static extern IntPtr ResolveTypeToken (IntPtr module, int token, IntPtr[] type_args, IntPtr[] method_args, out ResolveTokenError error);
+ 
+diff -ruN a/mcs/class/System.Drawing/System.Drawing/gdipFunctions.cs b/mcs/class/System.Drawing/System.Drawing/gdipFunctions.cs
+--- a/mcs/class/System.Drawing/System.Drawing/gdipFunctions.cs	2026-11-30 16:21:52.501828131 -0800
++++ b/mcs/class/System.Drawing/System.Drawing/gdipFunctions.cs	2026-11-30 16:21:52.497828152 -0800
+@@ -725,7 +725,7 @@
+ 		internal static extern Status GdipFillPath(IntPtr graphics, IntPtr brush, IntPtr path);
+ 
+ 		[DllImport(GdiPlus)]
+-		internal static extern Status GdipGetNearestColor(IntPtr graphics, out int argb);
++		internal static extern Status GdipGetNearestColor(IntPtr graphics, ref int argb);
+ 
+ 		[DllImport(GdiPlus)]
+ 		internal static extern Status GdipIsVisiblePoint(IntPtr graphics, float x, float y, out bool result);
+diff -ruN a/mcs/class/System.Drawing/System.Drawing/Graphics.cs b/mcs/class/System.Drawing/System.Drawing/Graphics.cs
+--- a/mcs/class/System.Drawing/System.Drawing/Graphics.cs	2026-11-30 16:21:52.501828131 -0800
++++ b/mcs/class/System.Drawing/System.Drawing/Graphics.cs	2026-11-30 16:21:52.493828174 -0800
+@@ -1836,9 +1836,12 @@
+ 		
+ 		public Color GetNearestColor (Color color)
+ 		{
+-			int argb;
+-			
+-			Status status = GDIPlus.GdipGetNearestColor (nativeGraphics, out argb);
++			// the colour goes in and the nearest one comes back (GdipGetNearestColor's argb is
++			// in/out); an "out" passed 0, so every caller got transparent black -- WinForms'
++			// PropertyGrid painted its category rows and labels black (mRemoteNG)
++			int argb = color.ToArgb ();
++
++			Status status = GDIPlus.GdipGetNearestColor (nativeGraphics, ref argb);
+ 			GDIPlus.CheckStatus (status);
+ 
+ 			return Color.FromArgb (argb);
+diff -ruN a/mono/metadata/cominterop.c b/mono/metadata/cominterop.c
+--- a/mono/metadata/cominterop.c	2026-11-30 16:21:52.501828131 -0800
++++ b/mono/metadata/cominterop.c	2026-11-30 16:21:52.485828216 -0800
+@@ -1052,6 +1052,12 @@
+ 	// .NET Framework, since they don't have a specific layout requested. mono, however,
+ 	// uses an explicit layout because it needs to be synced to libmono. Special case them.
+ 	if (m_class_get_image (klass) == mono_defaults.corlib) {
++		// System.Exception (and corlib's exceptions): .NET's is ClassInterfaceType.None with
++		// ComDefaultInterface(_Exception); mono's has neither and a sequential layout, so an
++		// Exception in a COM signature went to the struct marshaller ("Cannot generate recursive
++		// code to marshal type System.Exception": UltraSearch's exception wrapper property)
++		if (mono_class_has_parent (klass, mono_defaults.exception_class))
++			return TRUE;
+ 		cinfo = mono_custom_attrs_from_class_checked (klass, error);
+ 		mono_error_assert_ok (error);
+ 		if (cinfo) {
+@@ -3026,6 +3032,73 @@
+ 	return ret;
+ }
+ 
++/*
++ * The interface whose vtable an object's IDispatch is, as the .NET Framework gives it:
++ * ClassInterfaceType.None -- the class's default interface (ComDefaultInterface, else the
++ * first COM-visible interface it implements) when that interface is dual, so its IDispatch
++ * pointer can be called early-bound like the interface; ClassInterfaceType.AutoDual -- the
++ * class interface. NULL: IDispatch only (AutoDispatch, the default). Programs take the
++ * IDispatch of a variant (ObjectHandle.Unwrap) and call the interface's methods on it
++ * (UltraSearch's Delphi host called slot 7 of a 7-slot vtable).
++ */
++static MonoClass*
++cominterop_get_dispatch_iface (MonoClass *klass)
++{
++	ERROR_DECL (error);
++	MonoClass *ret = NULL;
++
++	if (!klass || mono_class_is_interface (klass) || klass == mono_defaults.object_class)
++		return NULL;
++	MonoCustomAttrInfo *cinfo = mono_custom_attrs_from_class_checked (klass, error);
++	if (!is_ok (error)) {
++		mono_error_cleanup (error);
++		return NULL;
++	}
++	if (!cinfo)
++		return NULL;
++
++	MonoClassInterfaceAttribute *class_attr = (MonoClassInterfaceAttribute *)
++		mono_custom_attrs_get_attr_checked (cinfo, mono_class_get_class_interface_attribute_class (), error);
++	mono_error_assert_ok (error);
++	if (class_attr && class_attr->intType == 2) {
++		ret = klass;
++	} else if (class_attr && class_attr->intType == 0) {
++		MonoReflectionComDefaultInterfaceAttribute *def_attr = (MonoReflectionComDefaultInterfaceAttribute *)
++			mono_custom_attrs_get_attr_checked (cinfo, mono_class_get_com_default_interface_attribute_class (), error);
++		mono_error_assert_ok (error);
++		if (def_attr && def_attr->type && def_attr->type->type->type == MONO_TYPE_CLASS)
++			ret = mono_type_get_class_internal (def_attr->type->type);
++		if (!ret) {
++			for (guint16 i = 0; i < m_class_get_interface_count (klass); i++) {
++				MonoClass *ic = m_class_get_interfaces (klass) [i];
++				if (cominterop_com_visible (ic)) {
++					ret = ic;
++					break;
++				}
++			}
++		}
++		if (ret && (!mono_class_is_interface (ret) || !cominterop_com_visible (ret)))
++			ret = NULL;
++		if (ret) {
++			/* only a dual interface: an IUnknown-only or dispatch-only one keeps the 7-slot IDispatch */
++			MonoCustomAttrInfo *icinfo = mono_custom_attrs_from_class_checked (ret, error);
++			mono_error_assert_ok (error);
++			if (icinfo) {
++				MonoInterfaceTypeAttribute *itf_attr = (MonoInterfaceTypeAttribute *)
++					mono_custom_attrs_get_attr_checked (icinfo, mono_class_get_interface_type_attribute_class (), error);
++				mono_error_assert_ok (error);
++				if (itf_attr && itf_attr->intType != 0)
++					ret = NULL;
++				if (!icinfo->cached)
++					mono_custom_attrs_free (icinfo);
++			}
++		}
++	}
++	if (!cinfo->cached)
++		mono_custom_attrs_free (cinfo);
++	return ret;
++}
++
+ /**
+  * cominterop_get_ccw_checked:
+  * @object: a pointer to the object
+@@ -3101,6 +3174,13 @@
+ 	if (itf == mono_class_get_iunknown_class ())
+ 		itf = mono_class_get_idispatch_class ();
+ 
++	/* an IDispatch that is the default dual interface (or the auto-dual class interface) */
++	if (itf == mono_class_get_idispatch_class ()) {
++		MonoClass *dispatch_iface = cominterop_get_dispatch_iface (mono_handle_class (object));
++		if (dispatch_iface)
++			itf = dispatch_iface;
++	}
++
+ 	cinfo = mono_custom_attrs_from_class_checked (itf, error);
+ 	mono_error_assert_ok (error);
+ 	if (cinfo) {

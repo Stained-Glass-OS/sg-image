@@ -800,3 +800,27 @@ wpf-0010-wpf-printed-text-is-text.patch (sg41)
       FlowDocument's 90 paragraphs read back with pdftotext; the text drawn
       where it was put on every page); sg40 fails them. Mutant
       SG_MUTANT_GDI_TEXT_RASTER (System.Printing).
+
+mono-0037-com-default-dual-dispatch-exception-interface-module-type-nearest-color.patch (sg42)
+    cominterop: the IDispatch of a ClassInterfaceType.None class is its default interface
+      (ComDefaultInterface, else the first COM-visible one) when that interface is dual, and
+      the class interface of an AutoDual class -- one pointer, as on .NET; it was a 7-slot
+      IDispatch whose next slots were zero. A System.Exception (corlib's exceptions) in a COM
+      signature goes out as an interface, as .NET's (ClassInterface None, _Exception); Mono's
+      Exception has a sequential layout and went to the struct marshaller ("Cannot generate
+      recursive code to marshal type System.Exception").
+    corlib: RuntimeModule has .NET Framework's internal RuntimeType property (the module's
+      <Module> type), which programs reach by reflection to run a module initializer.
+    System.Drawing: Graphics.GetNearestColor passes the colour in (GdipGetNearestColor's argb
+      is in/out); it passed 0, so every caller got transparent black.
+    Why: UltraSearch 4.9.5 (ledger i0718) crashed at start -- its Delphi host takes
+      JamCOMObjectFactory's IDispatch from ObjectHandle.Unwrap and calls the factory's methods
+      on it (call to address 0); then Jam.Interop runs LicenseManager.exe's module initializer
+      through Module.RuntimeType (it installs the resolver of the assemblies it carries
+      embedded), and reports exceptions through an interface property returning Exception.
+      mRemoteNG's Config property grid (ledger i0714) and every WinForms PropertyGrid painted
+      category rows and labels black: GridEntry/PropertyGridView take their brushes and text
+      colour from GetNearestColor.
+    Gate: test/mono-fork-test.sh (sg42): a dual default interface's slot 7 through
+      GetIDispatchForObject, an Exception returned through a COM interface, Module.RuntimeType,
+      GetNearestColor; sg41 fails all four.
