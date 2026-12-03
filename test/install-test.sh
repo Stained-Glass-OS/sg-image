@@ -288,6 +288,30 @@ page() {
     sleep 1
 }
 logged() { ssh_guest "journalctl -b -t sg-setup --no-pager -o cat | grep -q '$1'" 2>/dev/null; }
+# Setup's done page. The install copies the whole system: about 11 minutes on a quiet host
+# (next53's retry: 653 s from the installing page), against INSTALL_TIMEOUT 900 s -- and on a host
+# loaded by other work it took longer and the gate failed twice (next47, next53) while Setup was
+# still installing. Slower is not stuck: past INSTALL_TIMEOUT it waits on while the target disk is
+# still being read or written (the guest's /proc/diskstats), and fails when it has not been for
+# SG_INSTALL_STALL seconds (a real stall) or at three times INSTALL_TIMEOUT.
+target_io() { ssh_guest "awk '\$3 == \"$TGT_DEV\" { print \$6 + \$10 }' /proc/diskstats" 2>/dev/null; }
+wait_install_done() {
+    local t=0 idle=0 last="" io cap=$(( INSTALL_TIMEOUT * 3 )) stall=${SG_INSTALL_STALL:-240}
+    until [[ "$(seen "done")" -ge 1 ]]; do
+        io=$(target_io)
+        if [[ -n "$io" && "$io" != "$last" ]]; then idle=0; last=$io; else idle=$(( idle + 10 )); fi
+        if (( t >= cap )); then
+            fail "Setup never reached its 'done' page (${t}s, the target disk still in use)"; shot stuck-done; return 1
+        fi
+        if (( t >= INSTALL_TIMEOUT && idle >= stall )); then
+            fail "Setup never reached its 'done' page: nothing read or written on /dev/$TGT_DEV for ${idle}s (${t}s in)"
+            shot stuck-done; return 1
+        fi
+        sleep 10; t=$(( t + 10 ))
+    done
+    log "Setup's done page after ${t}s$( (( t > INSTALL_TIMEOUT )) && echo " (past ${INSTALL_TIMEOUT}s: the install was still writing)")"
+    sleep 1
+}
 wait_logged() {
     local t=0
     until logged "$1"; do (( t < ${2:-90} )) || { fail "Setup never logged '$1'"; return 1; }; sleep 2; t=$(( t + 2 )); done
@@ -453,7 +477,7 @@ qmp key tab; qmp key ret                          # focus starts on Back; Tab to
 log "installing onto /dev/$TGT_DEV as $OWNER, through Setup"
 page installing 1
 sleep 20; shot setup-installing
-page "done" 1 "$INSTALL_TIMEOUT" && shot setup-done
+wait_install_done && shot setup-done
 set -e
 ssh_guest "journalctl -b -t sg-setup -t sg-installd --no-pager -o cat; journalctl -b -u 'sg-installd@*' --no-pager -o cat" \
     > "$ARTIFACTS/setup.log" 2>&1 || true
