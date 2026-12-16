@@ -886,6 +886,12 @@ surface-test:
 boot-layout-test:
 	test/boot-layout-test.sh
 
+# Displays unplugged and back, locked and asleep (GitHub #49): layout, main display, windows,
+# work area and the lock screen over both heads. SG_HOTPLUG_DISK (a disk with an account);
+# the packages under test as SG_HOTPLUG_DEBS or SG_HOTPLUG_FILES.
+hotplug-test:
+	test/hotplug-test.sh
+
 # F5: install from the live system onto a blank disk, then boot that disk
 # alone and sign in as the owner it created (needs sudo for the boot menu).
 install-test:
