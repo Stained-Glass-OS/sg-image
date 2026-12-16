@@ -892,6 +892,13 @@ boot-layout-test:
 hotplug-test:
 	test/hotplug-test.sh
 
+# The shell ended three times in a row with programs with tray icons running (wine-sg 8921): each
+# time it comes back and Xwayland does not hang. SG_SHELLKILL_DISK (a disk with an account); the
+# packages under test as SG_SHELLKILL_DEBS or SG_SHELLKILL_FILES.
+.PHONY: shellkill-test
+shellkill-test:
+	test/shellkill-test.sh
+
 # F5: install from the live system onto a blank disk, then boot that disk
 # alone and sign in as the owner it created (needs sudo for the boot menu).
 install-test:

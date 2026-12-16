@@ -12,6 +12,10 @@
 #   2. Locked, both heads off 15 s (the PC asleep) and back: the same.
 #   3. A window maximized on the left display, that display unplugged: restored, it is on the
 #      main display, not off every screen where the left one was.
+#   4. Locked, the session changes its main display (as a dock or Settings does while the PC is
+#      locked): a program on the lock screen has the lock screen's own X screen as its one monitor
+#      (wine-sg 8920: its own display list), not the session's monitors, and the lock screen
+#      still covers its whole screen.
 #
 # Needs: KVM, a disk with Stained Glass installed and an account (SG_HOTPLUG_DISK, used through
 # a qcow2 overlay -- never changed; SG_HOTPLUG_USER / SG_HOTPLUG_PW), mingw (the window probe).
@@ -44,7 +48,7 @@ mkdir -p "$W"
 QPID='' DPID=''
 stop() { [ -n "$QPID" ] && kill "$QPID" 2>/dev/null; wait "$QPID" 2>/dev/null; QPID=
          [ -n "$DPID" ] && kill "$DPID" 2>/dev/null; DPID=; }
-trap 'stop; rm -f "$W/overlay.qcow2" "$W/bus.sock"' EXIT INT TERM
+trap 'stop; rm -f "$W/overlay.qcow2" "$W/bus.sock"' EXIT; trap 'exit 1' INT TERM
 SSHO=(-i "$KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -o LogLevel=ERROR)
 g() { ssh "${SSHO[@]}" -p "$PORT" root@127.0.0.1 "$@"; }
 put() { scp -q "${SSHO[@]}" -P "$PORT" "$1" root@127.0.0.1:"$2"; }
@@ -161,6 +165,11 @@ P=$(pgrep -f '[s]g-greeter64.exe /lock' | head -1); [ -n "$P" ] || exit 1
 E=$(tr '\0' '\n' < /proc/$P/environ | grep -E '^(DISPLAY|XAUTHORITY)=' | tr '\n' ' ')
 exec runuser -u "$(stat -c %U /proc/$P)" -- env $E "$@"
 EOS
+# a program run as the lock screen's own (the greeter's account and whole environment)
+g "cat > /root/lockwine.sh" <<'EOS'
+P=$(pgrep -f '[s]g-greeter64.exe /lock' | head -1); [ -n "$P" ] || exit 1
+cd /var/tmp && exec runuser -u "$(stat -c %U /proc/$P)" -- env -i $(tr '\0' '\n' < /proc/$P/environ | grep -v ' ' | tr '\n' ' ') "$@"
+EOS
 g "systemctl reboot" >/dev/null 2>&1; nap 20
 i=0; until g true 2>/dev/null; do i=$((i + 1)); [ $i -lt 60 ] || { echo "FAIL  no ssh after the restart"; exit 1; }; nap 5; done
 heads 1920x1080 1280x1024
@@ -259,6 +268,20 @@ read -r bx by bw bh _ <<<"$b"
 [ -n "$bx" ] && [ "$bx" -ge 0 ] && [ "$by" -ge 0 ] && [ $((bx + bw)) -le 1280 ] && [ $((by + bh)) -le 1024 ] \
     && pass "3: restored on the main display ($b)" || fail "3: restored at $b, not on the main display (0,0 1280x1024)"
 heads 1920x1080 1280x1024; nap 10
+
+# ---- 4. the session changes its main display while locked ---------------------------------------------
+wp restore b.txt >/dev/null; nap 2
+q key meta_l+l; nap 10
+g "sh /root/g.sh xrandr --output Virtual-1 --primary" >/dev/null; nap 3
+sessionlook
+lm=$(g "sh /root/lockwine.sh wine /var/tmp/sg-hotplug-winpos.exe mons 2>/dev/null" | tr -d '\r')
+lr=$(g "sh /root/lockx.sh xdpyinfo" | awk '/dimensions:/ {print $2}')
+[ "$(printf '%s\n' "$lm" | grep -c '^M ')" = 1 ] && printf '%s\n' "$lm" | grep -q "^M 0 0 ${lr%x*} ${lr#*x} " \
+    && pass "4: a program on the lock screen has its own screen ($lr) as its one monitor" \
+    || fail "4: a program on the lock screen has the monitors: $(printf '%s' "$lm" | tr '\n' ';') (lock screen $lr)"
+c=$(lockcover) && pass "4: the lock screen's window covers its whole screen" || fail "4: $c"
+unlock || fail "4: did not unlock"
+g "sh /root/g.sh xrandr --output Virtual-2 --primary" >/dev/null
 
 g "journalctl -b --no-pager" > "$W/journal.log" 2>&1
 [ "$RC" = 0 ] && echo "RESULT: PASS" || echo "RESULT: FAIL"
