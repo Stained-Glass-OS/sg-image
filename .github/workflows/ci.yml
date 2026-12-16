@@ -23,18 +23,18 @@ jobs:
     # job may run six hours).
     timeout-minutes: 330
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           path: sg-image
 
       - name: Check out sg-session
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: Stained-Glass-OS/sg-session
           path: sg-session
 
       - name: Check out wine-sg
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: Stained-Glass-OS/wine-sg
           path: wine-sg
@@ -42,13 +42,13 @@ jobs:
       # make image builds every package the image installs, from checkouts
       # beside this repo: the compositor and the shell panels too.
       - name: Check out sg-compositor
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: Stained-Glass-OS/sg-compositor
           path: sg-compositor
 
       - name: Check out sg-shell
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: Stained-Glass-OS/sg-shell
           path: sg-shell
@@ -56,7 +56,7 @@ jobs:
       # SG Mail (sg-mail-deb): the image has carried it since 2026-10-05, and
       # without the checkout staged-debs stopped at mail-deb
       - name: Check out sg-mail
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: Stained-Glass-OS/sg-mail
           path: sg-mail
@@ -71,7 +71,7 @@ jobs:
       # gate is red, and every red run then rebuilds Wine from scratch.
       - name: Restore the Wine build tree
         id: wine-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: wine-sg/build
           key: wine-build-trixie-${{ hashFiles('wine-sg/wine-version', 'wine-sg/patches/**', 'wine-sg/build.sh') }}
@@ -180,7 +180,7 @@ jobs:
 
       - name: Save the Wine build tree
         if: always() && steps.wine-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: wine-sg/build
           key: wine-build-trixie-${{ hashFiles('wine-sg/wine-version', 'wine-sg/patches/**', 'wine-sg/build.sh') }}
@@ -198,7 +198,7 @@ jobs:
       - name: Upload gate artifacts
         # The screenshot is the point. Upload it whether or not the gate passed.
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: boot-gate-artifacts
           path: |
