@@ -163,8 +163,10 @@ kr_remote() {   # CMD... as the lab user, on the remote session's bus
     ssh_guest "runuser -u $LAB_USER -- env XDG_RUNTIME_DIR=/run/user/$UID_LAB DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$UID_LAB/bus timeout 30 $*"
 }
 kr_remote_locked() {
-    kr_remote "gdbus call --session --dest org.freedesktop.secrets --object-path /org/freedesktop/secrets/collection/login --method org.freedesktop.DBus.Properties.Get org.freedesktop.Secret.Collection Locked" 2>&1 \
-        | sed -n 's/.*<\(true\|false\)>.*/\1/p'
+    # sg-keyring introduces itself to the daemon first: a bare first-message
+    # Get of the collection can abort gnome-keyring 48 (ledger i1646)
+    kr_remote "/usr/libexec/stained-glass/sg-keyring status" 2>/dev/null | tr -d '\r' \
+        | sed -n 's/^locked$/true/p; s/^open$/false/p'
 }
 KR_SECRET="sg-rdp-test-$RANDOM$RANDOM"
 printf '%s' "$KR_SECRET" | kr_remote "secret-tool store --label='SG RDP test' app sg-rdp-test" 2>"$ARTIFACTS/keyring-store.err" || true

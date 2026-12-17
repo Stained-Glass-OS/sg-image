@@ -431,16 +431,28 @@ fi
 kr_session() {   # CMD... as the session user, on the session's bus
     ssh_guest "uid=\$(id -u $LOGIN_USER); runuser -u $LOGIN_USER -- env XDG_RUNTIME_DIR=/run/user/\$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/\$uid/bus timeout 30 $*"
 }
+# "true" / "false": asked through sg-session's sg-keyring, which introduces
+# itself to the keyring daemon first. A bare first-message Properties.Get of
+# the collection (gdbus call, as this was) can abort gnome-keyring 48 -- it
+# may not know the client yet -- and leave the keyring locked (ledger i1646).
 kr_locked() {
-    kr_session "gdbus call --session --dest org.freedesktop.secrets --object-path /org/freedesktop/secrets/collection/login --method org.freedesktop.DBus.Properties.Get org.freedesktop.Secret.Collection Locked" 2>&1 \
-        | sed -n 's/.*<\(true\|false\)>.*/\1/p'
+    kr_session "/usr/libexec/stained-glass/sg-keyring status" 2>/dev/null | tr -d '\r' \
+        | sed -n 's/^locked$/true/p; s/^open$/false/p'
+}
+# the keyring daemon must not have died in this boot (it comes back locked)
+kr_crashes() {
+    ssh_guest "journalctl -b --no-pager -o cat | grep -E 'gnome-keyring-d(aemon)?.*(dumped core|terminated abnormally)|gkd_secret_service_get_pkcs11_session: assertion' | head -3" 2>/dev/null | tr -d '\r'
 }
 KR_SECRET="sg-boot-test-$RANDOM$RANDOM"
 if [[ "${SG_GUEST_CHECK:-session}" == session && $RC -eq 0 && "${SG_TEST_KEYRING:-1}" == 1 ]]; then
     printf '%s' "$KR_SECRET" | kr_session "secret-tool store --label='SG boot test' app sg-boot-test" 2>"$ARTIFACTS/keyring-store.err"
     got=$(kr_session "secret-tool lookup app sg-boot-test" 2>/dev/null | tr -d '\r')
-    if [[ "$got" == "$KR_SECRET" && "$(kr_locked)" == false ]]; then
-        echo "PASS  the session's keyring is open at sign-in: secret-tool stores and finds a secret, no prompt"
+    crashed=$(kr_crashes)
+    if [[ "$got" == "$KR_SECRET" && "$(kr_locked)" == false && -z "$crashed" ]]; then
+        echo "PASS  the session's keyring is open at sign-in: secret-tool stores and finds a secret, no prompt, the keyring daemon never died"
+    elif [[ -n "$crashed" ]]; then
+        echo "FAIL  the keyring daemon died after sign-in (it comes back locked): $crashed"
+        RC=1
     else
         echo "FAIL  keyring: lookup '$got', locked '$(kr_locked)'; $(head -c 300 "$ARTIFACTS/keyring-store.err")"
         ssh_guest "journalctl -b --no-pager -o cat | grep -i 'gkr-pam\|gnome-keyring' | tail -20" 2>/dev/null | sed 's/^/    /'
