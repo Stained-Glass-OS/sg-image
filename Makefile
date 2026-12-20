@@ -892,6 +892,14 @@ boot-layout-test:
 hotplug-test:
 	test/hotplug-test.sh
 
+# The sign-in screen on a 1920x1080 and a 2560x1440 monitor (GitHub #52): the main display covered
+# with the sign-in on it, the other with the picture, in both orders and after a session that
+# arranged them otherwise. SG_HEADS_DISK (a disk with an account); the packages under test as
+# SG_HEADS_DEBS or SG_HEADS_FILES.
+.PHONY: signin-heads-test
+signin-heads-test:
+	test/signin-heads-test.sh
+
 # The shell ended three times in a row with programs with tray icons running (wine-sg 8921): each
 # time it comes back and Xwayland does not hang. SG_SHELLKILL_DISK (a disk with an account); the
 # packages under test as SG_SHELLKILL_DEBS or SG_SHELLKILL_FILES.
