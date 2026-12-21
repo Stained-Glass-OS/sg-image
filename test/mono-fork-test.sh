@@ -85,6 +85,9 @@
 #     through its IDispatch (methods, properties, named arguments, [DISPID=n],
 #     the object's own errors), and C# "dynamic" on COM objects (Mesen's
 #     WScript.Shell CreateShortcut; mono-0031, corefx-0004);
+#   - (sg43) a resource's line breaks are line breaks in the SR classes resx2sr
+#     generates: Windows Forms' unhandled-exception dialog read "...close
+#     immediately.\\n\\nCOMException." (mRemoteNG; mono-0038);
 #   - (sg42) the IDispatch of a ClassInterface None class is its default dual
 #     interface (UltraSearch), an Exception goes to COM as an interface,
 #     RuntimeModule.RuntimeType, Graphics.GetNearestColor (mRemoteNG's property
@@ -2745,5 +2748,39 @@ else
         || fail "Module.RuntimeType: '$(v moduletype)' (sg41: noprop)"
     [ "$(v nearest)" = FF0AC81E ] && pass "Graphics.GetNearestColor gives the colour back (PropertyGrid)" \
         || fail "GetNearestColor: '$(v nearest)' (sg41: 00000000)"
+fi
+# (sg43) mono-0038 (i1541): resx2sr escaped a resource's newlines before its backslashes, so every SR class
+# it generated (System.Windows.Forms, DataVisualization, DirectoryServices.AccountManagement...) had a literal
+# backslash-n for each line break: Windows Forms' unhandled-exception dialog (ThreadExceptionDialog,
+# SR.ExDlgErrorText) read "...close immediately.\n\nCOMException." in mRemoteNG. sg42 fails both.
+mkdir -p "$C/sg43"
+cat > "$C/sg43/sg43.cs" <<'CS'
+// (sg43) the generated SR constants of System.Windows.Forms and its DataVisualization, read by reflection.
+using System; using System.Reflection;
+class P {
+  static string Get(string asm, string name) {
+    try {
+      Type t = Assembly.Load(asm).GetType("SR");
+      FieldInfo f = t == null ? null : t.GetField(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+      if (f == null) return "nofield";
+      string v = (string)f.GetRawConstantValue();
+      return v.Contains("\\") ? "literal" : v.Contains("\n\n") || v.Contains("\r\n") || v.Contains("\n") ? "real" : "noline";
+    } catch (Exception e) { return e.GetType().Name; }
+  }
+  static void Main() {
+    Console.WriteLine("swf=" + Get("System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089", "ExDlgErrorText"));
+    Console.WriteLine("dv=" + Get("System.Windows.Forms.DataVisualization, Version=4.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35", "DescriptionKeyWordAverageYValues"));
+  }
+}
+CS
+(cd "$C/sg43" && timeout 300 "$WINE" "$mcs" -out:sg43.exe sg43.cs >"$T/mcs43.out" 2>&1)
+if [ ! -f "$C/sg43/sg43.exe" ]; then
+    fail "the sg43 probe did not compile: $(cat "$T/mcs43.out")"
+else
+    out=$(cd "$C/sg43" && timeout -s KILL 120 "$WINE" sg43.exe 2>&1 | tr -d '\r')
+    [ "$(v swf)" = real ] && pass "Windows Forms' unhandled-exception text has real line breaks (mRemoteNG's dialog)" \
+        || fail "SR.ExDlgErrorText: '$(v swf)' (sg42: literal)"
+    [ "$(v dv)" = real ] && pass "and DataVisualization's SR too (every class resx2sr generates)" \
+        || fail "DataVisualization SR: '$(v dv)' (sg42: literal)"
 fi
 exit $RC
