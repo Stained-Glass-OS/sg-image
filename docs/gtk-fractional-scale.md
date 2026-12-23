@@ -74,9 +74,16 @@ Debian update gives a later date. Each release builds from Debian's current
 source, so a security update is taken by the next release; unchanged
 inputs come from the cache. `libgtk-3-0t64` and `libgtk-3-common` (installed
 in the image) are staged for the image; every other binary package of the
-two sources goes to the apt repository only (`$(BUILD)/repo-only`), so
+two sources goes to the apt repository (`$(BUILD)/repo-only`), so
 machines that install GTK 4 programs, or have `gir1.2-gtk-3.0` or the -dev
-packages, get matching versions. The test is `test/gtk-scale-test.sh`.
+packages, get matching versions. The amd64 ones also go to the image's
+`/opt/sg-upgrades`, and `mkosi.postinst.chroot` puts in ours of those the
+image already has: mkosi resolves the package list against Debian only, so
+`gir1.2-gtk-3.0` (orca), `libgtk-4-1`/`libgtk-4-common` (gcr4) and
+`gtk-update-icon-cache` (adwaita-icon-theme) came in as Debian's and apt
+upgraded them right after an install (ledger i1714). The image step checks
+the built image with `test/image-current-test.sh` (none of our packages
+older in the image than we build it). The test is `test/gtk-scale-test.sh`.
 
 ## 32-bit (i386) GTK: not built -- decided 2026-10-06
 

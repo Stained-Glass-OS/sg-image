@@ -19,7 +19,7 @@ SG_SHELL    ?= ../sg-shell
 SG_OFFICE   ?= ../sg-office
 SG_MAIL     ?= ../sg-mail
 
-.PHONY: desktop-deb desktop-test keyring-test keyring-reset-test netlock-test firewall-test gtk-scale-debs gtk-scale-test surface-test boot-layout-test image-deps-test thunderbird-deb thunderbird-test thunderbird-test-mutants davmail-deb davmail-pkg davmail-test davmail-test-mutants mono-config-test mono-fork-test wpf-flow-test wpf-dpi-test wpf-print-test mono-deb gecko-deb gecko-test gtk-deb gtk-theme-test dymo-deb dymo-print-test splash boot-time-test print-test net-test fileaccess-test token-test procagent-test elevate-test elevated-test policy-test privilege-test addons speech apps apps-deb apps-test update-test repo repo-check publish lab-password compositor-deb shell-deb office-deb mail-deb all image boot-test multiuser-test d3d-test test deps sshkey staged-debs session-deb wine-deb d3d d3d-deb dcomp-test dcomp-refresh-test ctxstate-test videodecode-test d3d9-test surface-handle-test keyedmutex-test d3d12share-test d3d-patchrev upgrade-order-test clean distclean
+.PHONY: image-current-test desktop-deb desktop-test keyring-test keyring-reset-test netlock-test firewall-test gtk-scale-debs gtk-scale-test surface-test boot-layout-test image-deps-test thunderbird-deb thunderbird-test thunderbird-test-mutants davmail-deb davmail-pkg davmail-test davmail-test-mutants mono-config-test mono-fork-test wpf-flow-test wpf-dpi-test wpf-print-test mono-deb gecko-deb gecko-test gtk-deb gtk-theme-test dymo-deb dymo-print-test splash boot-time-test print-test net-test fileaccess-test token-test procagent-test elevate-test elevated-test policy-test privilege-test addons speech apps apps-deb apps-test update-test repo repo-check publish lab-password compositor-deb shell-deb office-deb mail-deb all image boot-test multiuser-test d3d-test test deps sshkey staged-debs session-deb wine-deb d3d d3d-deb dcomp-test dcomp-refresh-test ctxstate-test videodecode-test d3d9-test surface-handle-test keyedmutex-test d3d12share-test d3d-patchrev upgrade-order-test clean distclean
 
 all: image
 
@@ -660,8 +660,16 @@ gtk-scale-debs: staged-debs
 	gtk-scale/build-i386.sh gtk3 $(GTK_SCALE_CACHE) $(GTK_SCALE_OUT) && \
 	gtk-scale/build-i386.sh gtk4 $(GTK_SCALE_CACHE) $(GTK_SCALE_OUT)
 	@rm -f $(REPO_ONLY)/*.deb
+	@rm -rf $(EXTRA_TREE)/opt/sg-upgrades && mkdir -p $(EXTRA_TREE)/opt/sg-upgrades
+	@# the rest of both sources' amd64 packages also go to the image's
+	@# upgrades: mkosi takes Debian's for whatever its packages depend on
+	@# (orca: gir1.2-gtk-3.0, gcr4: libgtk-4-1, adwaita-icon-theme:
+	@# gtk-update-icon-cache), and the image put in ours only for those
+	@# (mkosi.postinst.chroot; ledger i1714: apt upgraded four right after install)
 	@for d in $(GTK_SCALE_OUT)/*.deb; do \
-	    case "$$(basename $$d)" in libgtk-3-0t64_*_amd64.deb|libgtk-3-common_*) cp $$d $(EXTRA_TREE)/opt/sg-packages/ ;; *) cp $$d $(REPO_ONLY)/ ;; esac; \
+	    case "$$(basename $$d)" in libgtk-3-0t64_*_amd64.deb|libgtk-3-common_*) cp $$d $(EXTRA_TREE)/opt/sg-packages/ ;; \
+	        *_amd64.deb|*_all.deb) cp $$d $(REPO_ONLY)/ && cp $$d $(EXTRA_TREE)/opt/sg-upgrades/ ;; \
+	        *) cp $$d $(REPO_ONLY)/ ;; esac; \
 	done
 	@src="gtk-scale $$(cat gtk-scale/build-debs.sh gtk-scale/*.patch | sha256sum | cut -c1-40)"; \
 	for d in $(GTK_SCALE_OUT)/*.deb; do echo "$$(dpkg-deb -f $$d Package) $$src"; done | sort -u > $(REPO_ONLY)/SOURCES; \
@@ -778,6 +786,11 @@ image: staged-debs d3d-deb apps-deb addons mono-deb gecko-deb gtk-deb gtk-scale-
 	rm -f $(EXTRA_TREE)/root/.ssh/authorized_keys
 	mkosi --force --image-version=$$(date -u +%Y%m%d)-$$(git rev-parse --short HEAD)$$(git diff --quiet HEAD -- . 2>/dev/null || echo -dirty)
 	@ls -lh $(IMAGE)
+	@# no package of ours older in the image than we build it (i1714)
+	sh test/image-current-test.sh $(IMAGE) $(GTK_SCALE_OUT) || [ $$? = 77 ]
+
+image-current-test:
+	sh test/image-current-test.sh $(IMAGE) $(GTK_SCALE_OUT)
 
 # --- gate ------------------------------------------------------------------
 
@@ -1063,7 +1076,7 @@ deps:
 
 clean:
 	rm -rf $(BUILD)/run-disk.raw $(BUILD)/run-vars.fd $(BUILD)/artifacts $(BUILD)/qmp.sock
-	rm -rf $(EXTRA_TREE)/opt/sg-packages
+	rm -rf $(EXTRA_TREE)/opt/sg-packages $(EXTRA_TREE)/opt/sg-upgrades
 
 distclean: clean
 	mkosi clean || true

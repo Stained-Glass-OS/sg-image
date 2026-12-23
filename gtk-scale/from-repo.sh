@@ -1,7 +1,9 @@
 #!/bin/sh
-# gtk-scale/from-repo.sh OUT: the image's two patched GTK 3 packages
-# (libgtk-3-0t64, libgtk-3-common) as https://freesoft.page/apt publishes
-# them, each verified against the SHA-256 in the repository's index. For CI,
+# gtk-scale/from-repo.sh OUT: the image's patched GTK packages
+# (libgtk-3-0t64, libgtk-3-common, and the four the image has because its
+# packages depend on them: gir1.2-gtk-3.0, gtk-update-icon-cache, libgtk-4-1,
+# libgtk-4-common -- i1714) as https://freesoft.page/apt publishes them,
+# each verified against the SHA-256 in the repository's index. For CI,
 # which has no deb-src and no 1.5 h for a GTK build (SG_GTK_FROM_REPO=1);
 # releases build them with build-debs.sh.
 # SPDX-License-Identifier: AGPL-3.0-or-later
@@ -11,7 +13,7 @@ REPO=${SG_APT_URL:-https://freesoft.page/apt}
 T=$(mktemp -d) && trap 'rm -rf "$T"' EXIT
 curl -fsSL --retry 3 "$REPO/dists/trixie/main/binary-amd64/Packages" -o "$T/Packages"
 mkdir -p "$OUT"
-for pkg in libgtk-3-0t64 libgtk-3-common; do
+for pkg in libgtk-3-0t64 libgtk-3-common gir1.2-gtk-3.0 gtk-update-icon-cache libgtk-4-1 libgtk-4-common; do
     # the newest +sg build of the package in the index
     entry=$(awk -v p="$pkg" 'BEGIN { RS = ""; FS = "\n" }
         { name = ""; ver = ""; file = ""; sum = ""

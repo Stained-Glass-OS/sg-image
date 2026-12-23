@@ -36,6 +36,30 @@ else
     exit 1
 fi
 
+# --- the rest of our GTK, where the image has Debian's -----------------------
+# mkosi resolves the package list against Debian only; what our packages
+# replace comes in above, by dpkg. GTK's other packages (gtk-scale: the same
+# two sources) came in as Debian's wherever an image package depends on them
+# -- orca on gir1.2-gtk-3.0, gcr4 on libgtk-4-1, adwaita-icon-theme on
+# gtk-update-icon-cache -- and apt upgraded them to ours right after install
+# (ledger i1714). Ours replace exactly those: nothing is added that the image
+# does not have.
+if [ -d /opt/sg-upgrades ]; then
+    up=""
+    for d in /opt/sg-upgrades/*.deb; do
+        [ -e "$d" ] || continue
+        p=$(dpkg-deb -f "$d" Package); a=$(dpkg-deb -f "$d" Architecture)
+        [ "$a" = all ] || p="$p:$a"
+        if [ "$(dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null)" = installed ]; then up="$up $d"; fi
+    done
+    if [ -n "$up" ]; then
+        echo "[sg-image] ours where the image has Debian's:$(for d in $up; do printf ' %s' "$(basename "$d" .deb)"; done)"
+        # shellcheck disable=SC2086
+        dpkg -i $up
+    fi
+    rm -rf /opt/sg-upgrades
+fi
+
 # Fail the build rather than the boot if the Wine we depend on is not actually
 # here. Without this the image builds happily and the session dies later for a
 # reason that takes a boot gate and a screenshot to diagnose.
