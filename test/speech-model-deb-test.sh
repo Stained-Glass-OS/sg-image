@@ -42,7 +42,11 @@ mv "$W/live" "$W/gone"
 run && cmp -s "$W/out/$F" "$W/gone/$F" && grep -qx 'sg-speech-model-parakeet 0123src' "$W/out/SOURCES" \
     && pass "cached: staged without the repository" || fail "cached: $(tail -n2 "$W/log")"
 rm -rf "$W/cache"; run && fail "nothing cached and no repository, yet it went on" || pass "nothing cached and no repository: it fails"
-mv "$W/gone" "$W/live"; cp "$W/live/$F" "$W/keep"; printf x >> "$W/live/$F"; rm -rf "$W/cache"
+# another package that is as good as this one, with the same model files: only its SHA-256 tells (a damaged file
+# would do for some dpkg-deb versions alone: 1.23 refuses one of odd size)
+mv "$W/gone" "$W/live"; cp "$W/live/$F" "$W/keep"; rm -rf "$W/cache"
+echo 'Homepage: https://example.org/' >> "$W/root/DEBIAN/control"
+dpkg-deb --root-owner-group -Zgzip --build "$W/root" "$W/live/$F" >/dev/null
 run && fail "a file that is not the pinned one was staged" || pass "a file that is not the pinned one is refused"
 cp "$W/keep" "$W/live/$F"; rm -rf "$W/cache"; define "$(printf 'two?' | sha256sum | cut -d' ' -f1)"
 run && fail "a package with another b.bin was staged" || pass "a file in it that is not sgspeech.FILES' is refused"
