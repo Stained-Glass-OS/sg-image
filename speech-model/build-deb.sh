@@ -1,16 +1,16 @@
 #!/bin/bash
-# Package voice typing's speech model as a .deb: sg-speech-model-parakeet.
+# Package a NEW speech model for voice typing as a .deb: sg-speech-model-parakeet.
+# By hand only, for another model or packaging: builds and releases stage the
+# published file (from-repo.sh).
 #
 #   speech-model/build-deb.sh SG_SESSION_DIR CACHE_DIR OUT_DIR
 #
 # Parakeet TDT 0.6B v3 (NVIDIA, int8 ONNX export by istupakov; CC BY 4.0) and
-# Silero VAD v5 (MIT), 642 MB. The weights are never in git: they are fetched
-# at build time from the pinned revisions in sg-session's sgspeech.FILES, each
-# checked by size and SHA-256 by sg-dictate's own fetch_model, into CACHE_DIR
-# (kept between builds), then packaged under
+# Silero VAD v5 (MIT), 642 MB. The weights are never in git: put the files and
+# their NOTICE into CACHE_DIR/<model>/. Each is checked by size and SHA-256
+# against sg-session's sgspeech.FILES, then packaged under
 # /usr/share/stained-glass-speech/<model>/ with the stamp (.verified) that
-# marks a complete model. sg-session looks there before the copy sg-speechd
-# downloads into /var/lib/stained-glass-speech.
+# marks a complete model.
 #
 # The version is the model's: upstream revision date + our packaging revision.
 # A different FILES list must come with a new version (the repository refuses
@@ -27,14 +27,21 @@ log() { echo "[speech-model] $*"; }
 
 mkdir -p "$CACHE" "$OUT"
 CACHE=$(cd "$CACHE" && pwd)
-log "fetching and verifying the model (cached in $CACHE)"
-SG_SPEECH_DIR="$CACHE" SG_SPEECH_LIB="$SESSION/speech" python3 -c '
-import runpy, sys
-g = runpy.run_path(sys.argv[1], run_name="sg_image")
-g["fetch_model"](lambda done, total: None)' "$SESSION/speech/sg-dictate"
-MODEL_NAME=$(SG_SPEECH_LIB="$SESSION/speech" python3 -c '
-import sys; sys.path.insert(0, sys.argv[1]); import sgspeech; print(sgspeech.MODEL_NAME)' "$SESSION/speech")
-[[ -f "$CACHE/$MODEL_NAME/.verified" ]] || { echo "build-deb: the model did not verify" >&2; exit 1; }
+log "checking the model in $CACHE"
+MODEL_NAME=$(python3 -c '
+import hashlib, os, sys
+sys.path.insert(0, sys.argv[1]); sys.dont_write_bytecode = True
+import sgspeech
+d = os.path.join(sys.argv[2], sgspeech.MODEL_NAME)
+if not os.path.exists(os.path.join(d, "NOTICE")):
+    sys.exit("build-deb: no NOTICE in " + d)
+for name, size, sha in sgspeech.FILES:
+    with open(os.path.join(d, name), "rb") as f:
+        if hashlib.file_digest(f, "sha256").hexdigest() != sha or f.tell() != size:
+            sys.exit("build-deb: %s is not the file sgspeech.FILES has" % name)
+with open(os.path.join(d, ".verified"), "w") as f:
+    f.writelines("%s  %s\n" % (sha, name) for name, _, sha in sgspeech.FILES)
+print(sgspeech.MODEL_NAME)' "$SESSION/speech" "$CACHE")
 
 W=$(mktemp -d "${TMPDIR:-/var/tmp}/sg-speech-deb.XXXXXX")
 trap 'rm -rf "$W"' EXIT

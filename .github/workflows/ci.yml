@@ -82,6 +82,10 @@ jobs:
         working-directory: sg-image
         run: bash test/release-retry-test.sh
 
+      - name: Speech model staging
+        working-directory: sg-image
+        run: make speech-model-deb-test
+
       # The runner's preinstalled toolchains are not needed, and the Wine
       # tree, the packages and an image of several GB do not fit beside them.
       - name: Free disk space

@@ -19,7 +19,7 @@ SG_SHELL    ?= ../sg-shell
 SG_OFFICE   ?= ../sg-office
 SG_MAIL     ?= ../sg-mail
 
-.PHONY: image-current-test desktop-deb desktop-test keyring-test keyring-reset-test netlock-test firewall-test gtk-scale-debs gtk-scale-test surface-test boot-layout-test image-deps-test thunderbird-deb thunderbird-test thunderbird-test-mutants davmail-deb davmail-pkg davmail-test davmail-test-mutants mono-config-test mono-fork-test wpf-flow-test wpf-dpi-test wpf-print-test mono-deb gecko-deb gecko-test gtk-deb gtk-theme-test dymo-deb dymo-print-test splash boot-time-test print-test net-test fileaccess-test token-test procagent-test elevate-test elevated-test policy-test privilege-test addons speech apps apps-deb apps-test update-test repo repo-check publish lab-password compositor-deb shell-deb office-deb mail-deb all image boot-test multiuser-test d3d-test test deps sshkey staged-debs session-deb wine-deb d3d d3d-deb dcomp-test dcomp-refresh-test ctxstate-test videodecode-test d3d9-test surface-handle-test keyedmutex-test d3d12share-test d3d-patchrev upgrade-order-test clean distclean
+.PHONY: speech-model-deb-test image-current-test desktop-deb desktop-test keyring-test keyring-reset-test netlock-test firewall-test gtk-scale-debs gtk-scale-test surface-test boot-layout-test image-deps-test thunderbird-deb thunderbird-test thunderbird-test-mutants davmail-deb davmail-pkg davmail-test davmail-test-mutants mono-config-test mono-fork-test wpf-flow-test wpf-dpi-test wpf-print-test mono-deb gecko-deb gecko-test gtk-deb gtk-theme-test dymo-deb dymo-print-test splash boot-time-test print-test net-test fileaccess-test token-test procagent-test elevate-test elevated-test policy-test privilege-test addons speech apps apps-deb apps-test update-test repo repo-check publish lab-password compositor-deb shell-deb office-deb mail-deb all image boot-test multiuser-test d3d-test test deps sshkey staged-debs session-deb wine-deb d3d d3d-deb dcomp-test dcomp-refresh-test ctxstate-test videodecode-test d3d9-test surface-handle-test keyedmutex-test d3d12share-test d3d-patchrev upgrade-order-test clean distclean
 
 all: image
 
@@ -702,22 +702,19 @@ image-deps-test:
 # the Debian package sg-speech-model-parakeet (speech-model/build-deb.sh):
 # installed in the image so Win+H works out of the box and offline, and
 # published on the apt site like any package. A machine without it still gets
-# the model from sg-speechd on first use.
+# the model from sg-speechd on first use, out of the same published file.
 #
-# The file list, pinned revisions and SHA-256s are sg-session's sgspeech.FILES,
-# fetched by sg-dictate's own fetch_model into a cache: one definition of "the
-# model is complete", shared with sg-speechd.
+# The published file itself is staged (speech-model/from-repo.sh), checked
+# against sg-session's sgspeech.py and cached: the model is nowhere else any
+# more, and its version and contents stay as they are.
 SPEECH_CACHE := $(BUILD)/speech-cache
 
-# Rebuilt every time (staged-debs clears the staging directory); the download
-# is cached, so that is a minute of packaging, not a download.
 speech: staged-debs
 	@rm -rf $(EXTRA_TREE)/var/lib/stained-glass-speech
-	speech-model/build-deb.sh $(SG_SESSION) $(SPEECH_CACHE) $(EXTRA_TREE)/opt/sg-packages
-	@# Its source is the pinned file list (names, sizes, SHA-256s) and the
-	@# packaging script -- not the rest of sgspeech.py, which changes with code.
-	@echo "sg-speech-model-parakeet $$( { cat speech-model/build-deb.sh; SG_SPEECH_LIB=$(SG_SESSION)/speech python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import sgspeech; print(sgspeech.MODEL_NAME, sgspeech.FILES)' $(SG_SESSION)/speech; } | sha256sum | cut -c1-40)" \
-	  >> $(EXTRA_TREE)/opt/sg-packages/SOURCES
+	speech-model/from-repo.sh $(SG_SESSION) $(SPEECH_CACHE) $(EXTRA_TREE)/opt/sg-packages
+
+speech-model-deb-test:
+	bash test/speech-model-deb-test.sh && bash test/speech-model-deb-test.sh --mutants
 
 # --- Stained Glass OS on an existing Debian ------------------------------------
 
