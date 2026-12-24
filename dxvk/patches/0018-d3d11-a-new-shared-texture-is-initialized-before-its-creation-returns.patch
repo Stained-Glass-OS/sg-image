@@ -1,0 +1,195 @@
+From: Stained Glass OS <ke7oxh@gmail.com>
+Subject: [PATCH] d3d11: a new shared texture is initialized before its creation returns
+
+Creating a shared texture waits for its initial clear, so that a second device can use the texture
+at once. The wait looked at whether the image is in use, which it is only once the CS thread has
+recorded the clear; when the CS thread was behind, the wait returned at once, the clear came later
+and wiped out what the second device had drawn (ledger i1800: 14 of 24 drawings lost on lavapipe, 9
+of 24 on NVIDIA). The creation now lets the CS thread record the clear first, then waits for that
+image. Textures that are not shared are not waited for, as before.
+
+The clear goes through the context's queue. While that queue waits for a fence nobody has signaled
+yet, creation does not wait: the signal may be the same thread's next call. The keyed mutex is then
+set up without ReleaseSync's wait for the image. The list of such fences (0017) gets a lock, as
+textures are created on any thread, and a fence is noted before its wait is queued.
+
+---
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 12d5dd6..421997d 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -213,6 +213,9 @@ namespace dxvk {
+ 
+     ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, true);
+ 
++    // Before the wait is queued: see IsBehindFence
++    NoteFenceWait(fence->GetFence(), Value);
++
+     EmitCs([
+       cFence = fence->GetFence(),
+       cValue = Value
+@@ -220,20 +223,6 @@ namespace dxvk {
+       ctx->waitFence(cFence, cValue);
+     });
+ 
+-    // Remember the highest value for each fence, see FinishSharedWrites
+-    for (auto& wait : m_queuedFenceWaits) {
+-      if (wait.fence == fence->GetFence()) {
+-        wait.value = std::max<uint64_t>(wait.value, Value);
+-        return S_OK;
+-      }
+-    }
+-
+-    if (m_queuedFenceWaits.size() >= 16u) {
+-      m_queuedFenceWaits.erase(std::remove_if(m_queuedFenceWaits.begin(), m_queuedFenceWaits.end(),
+-        [] (const DxvkFenceValuePair& w) { return w.fence->getValue() >= w.value; }), m_queuedFenceWaits.end());
+-    }
+-
+-    m_queuedFenceWaits.emplace_back(fence->GetFence(), Value);
+     return S_OK;
+   }
+ 
+@@ -1289,6 +1278,45 @@ namespace dxvk {
+   }
+ 
+ 
++  /* Stained Glass OS (dxvk/patches/0017, 0018): fences this queue was told to wait for. A CPU
++   * wait for the queue's work must not be made while one is unsignaled: the signal may be the
++   * waiting thread's own next call. Textures are created on any thread, hence the lock. */
++  void D3D11ImmediateContext::NoteFenceWait(const Rc<DxvkFence>& Fence, uint64_t Value) {
++    std::lock_guard lock(m_queuedFenceLock);
++
++    // Only the highest value counts for each fence
++    for (auto& wait : m_queuedFenceWaits) {
++      if (wait.fence == Fence) {
++        wait.value = std::max(wait.value, Value);
++        return;
++      }
++    }
++
++    if (m_queuedFenceWaits.size() >= 16u) {
++      m_queuedFenceWaits.erase(std::remove_if(m_queuedFenceWaits.begin(), m_queuedFenceWaits.end(),
++        [] (const DxvkFenceValuePair& w) { return w.fence->getValue() >= w.value; }), m_queuedFenceWaits.end());
++    }
++
++    m_queuedFenceWaits.emplace_back(Fence, Value);
++  }
++
++
++  bool D3D11ImmediateContext::IsBehindFence() {
++    std::lock_guard lock(m_queuedFenceLock);
++
++    while (!m_queuedFenceWaits.empty()) {
++      auto& wait = m_queuedFenceWaits.back();
++
++      if (wait.fence->getValue() < wait.value)
++        return true;
++
++      m_queuedFenceWaits.pop_back();
++    }
++
++    return false;
++  }
++
++
+   void D3D11ImmediateContext::FinishSharedWrites() {
+     // On 11on12 the queue belongs to D3D12, whose waits are not known here
+     if (m_parent->Is11on12Device())
+@@ -1298,14 +1326,8 @@ namespace dxvk {
+     // If this queue itself waits for a fence nobody has signaled yet, the
+     // signal may be this thread's next call on another device: Windows'
+     // Flush returns. The writes stay noted for the next Flush.
+-    while (!m_queuedFenceWaits.empty()) {
+-      auto& wait = m_queuedFenceWaits.back();
+-
+-      if (wait.fence->getValue() < wait.value)
+-        return;
+-
+-      m_queuedFenceWaits.pop_back();
+-    }
++    if (IsBehindFence())
++      return;
+ #endif
+ 
+     for (const auto& entry : m_sharedWrites) {
+diff --git a/src/d3d11/d3d11_context_imm.h b/src/d3d11/d3d11_context_imm.h
+index 6f57d21..b20931e 100644
+--- a/src/d3d11/d3d11_context_imm.h
++++ b/src/d3d11/d3d11_context_imm.h
+@@ -104,6 +104,13 @@ namespace dxvk {
+             DxvkCsChunkRef&&            Chunk,
+             bool                        Synchronize);
+ 
++    /**
++     * \brief Whether the queue waits for a fence that is not signaled yet
++     *
++     * Can be called from any thread.
++     */
++    bool IsBehindFence();
++
+     template<typename Fn>
+     void InjectCs(
+             DxvkCsQueue                 Queue,
+@@ -144,8 +151,13 @@ namespace dxvk {
+ 
+     bool                    m_hasPendingUnresolvedPass = false;
+ 
++    dxvk::mutex                     m_queuedFenceLock;
+     std::vector<DxvkFenceValuePair> m_queuedFenceWaits;
+ 
++    void NoteFenceWait(
++      const Rc<DxvkFence>&              Fence,
++            uint64_t                    Value);
++
+     HRESULT MapBuffer(
+             D3D11Buffer*                pResource,
+             D3D11_MAP                   MapType,
+diff --git a/src/d3d11/d3d11_initializer.cpp b/src/d3d11/d3d11_initializer.cpp
+index 0602cbb..0ce2203 100644
+--- a/src/d3d11/d3d11_initializer.cpp
++++ b/src/d3d11/d3d11_initializer.cpp
+@@ -395,10 +395,43 @@ namespace dxvk {
+     // Ensure that initialization commands are submitted and waited on before
+     // returning control to the application in order to avoid race conditions
+     // in case the texture is used immediately on a secondary device.
++    bool behindFence = false;
++
+     if (pResource->HasImage()) {
+       ExecuteFlush();
+ 
+-      m_device->waitForResource(*pResource->GetImage(), DxvkAccess::Write);
++#ifndef SG_MUTANT_SHARED_INIT_UNSYNCED
++      // Stained Glass OS (dxvk/patches/0018): the image only counts as in use once the CS
++      // thread has processed its initialization. Without this, the wait below could return
++      // at once, and the initial clear then wiped out what a second device drew. (On 11on12
++      // the queue is D3D12's, whose fence waits are not known here: as before.)
++      if (!m_parent->Is11on12Device()) {
++        m_parent->GetContext()->InjectCsChunk(DxvkCsQueue::HighPriority,
++          m_parent->AllocCsChunk(DxvkCsChunkFlag::SingleUse), true);
++      }
++#endif
++
++#ifndef SG_MUTANT_CREATE_WAITS_BEHIND_FENCE
++      // The initialization goes through the context's queue. If that waits for a fence
++      // nobody has signaled yet, waiting here could hang the thread that would signal it.
++      // Checked after the initialization was submitted: later waits do not matter.
++      behindFence = m_parent->GetContext()->IsBehindFence();
++#endif
++
++      if (!behindFence)
++        m_device->waitForResource(*pResource->GetImage(), DxvkAccess::Write);
++    }
++
++    // The interface's ReleaseSync waits for the image, too
++    if (behindFence) {
++      auto mutex = pResource->GetImage()->getKeyedMutex();
++
++      if (mutex != nullptr) {
++        mutex->AcquireSync(0, 0);
++        mutex->ReleaseSync(0);
++      }
++
++      return;
+     }
+ 
+     // If a keyed mutex is used, initialize that to the correct state as well.

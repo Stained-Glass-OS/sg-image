@@ -149,7 +149,7 @@ static bool make_shared(Dev *w, Dev *r, UINT misc, Tex **tw, Tex **tr)
 }
 
 static const char *ways[] = { "clear", "draw", "copy", "copyregion", "update", "resolve", "compute", "clearuav", "clearview", "list",
-                              "nested", "stillbound", "keptbound", "otherwork", "twoflushes", "flush1", "kmthandle", "opened", "query", "querydraw", "d3d10", NULL };
+                              "nested", "stillbound", "keptbound", "otherwork", "twoflushes", "flush1", "kmthandle", "opened", "query", "querydraw", "created", "d3d10", NULL };
 
 /* writes VALUE to T the given way; false: not supported here */
 static void write_way(const char *way, Dev *v, Tex *t, int value)
@@ -247,7 +247,6 @@ static int stale_of(const char *way)
     shared_size = !strcmp(way, "query") ? BIG : SIZE;
     if (!make_shared(wd, rd, misc, &w, &r)) return -1;
     shared_size = SIZE;
-    read_px(&A, w); Sleep(20);      /* the creating device's initial clear is done: not what is tested here */
     if (!strcmp(way, "opened")) { Tex *t = w; w = r; r = t; wd = &B; rd = &A; }
     if (!strcmp(way, "flush1")) wd->c->QueryInterface(IID_ID3D11DeviceContext3, (void **)&c3);
     for (int i = 1; i <= ROUNDS; i++)
@@ -266,6 +265,26 @@ static int stale_of(const char *way)
         if (read_px(rd, r) != i * 10) stale++;
     }
     w->Release(); r->Release();
+    return stale;
+}
+
+/* A creates the texture while it has much queued, B opens and draws it at once: A's initial
+ * clear must not come after B's drawing */
+static int stale_created()
+{
+    int stale = 0;
+    for (int i = 1; i <= ROUNDS; i++)
+    {
+        Tex *w, *r; ID3D11RenderTargetView *rt; float col[4] = { i * 10 / 255.0f, 0, 0, 1 };
+        busy(&A); A.c->PSSetShader(A.ps, NULL, 0);
+        for (int k = 0; k < 3000; k++) { A.c->OMSetBlendState(NULL, NULL, ~(UINT)(k & 1)); A.c->Draw(3, 3); }
+        if (!make_shared(&A, &B, D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE, &w, &r)) return -1;
+        B.d->CreateRenderTargetView(r, NULL, &rt);
+        B.c->ClearRenderTargetView(rt, col); B.c->Flush();
+        Sleep(20);      /* the drawing itself is not in question here */
+        if (read_px(&A, w) != i * 10) stale++;
+        rt->Release(); w->Release(); r->Release();
+    }
     return stale;
 }
 
@@ -358,6 +377,26 @@ static DWORD WINAPI behind_fence(void *arg)
     return 0;
 }
 
+/* the same queue, and shared textures are created on it: that must return as well */
+static DWORD WINAPI create_behind_fence(void *arg)
+{
+    static const UINT misc[] = { D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
+                                 D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX | D3D11_RESOURCE_MISC_SHARED_NTHANDLE };
+    ID3D11Device5 *a5; ID3D11DeviceContext4 *a4; ID3D11Fence *f; Tex *t; IDXGIKeyedMutex *km;
+    Dev *v = (Dev *)arg;
+    v->d->QueryInterface(IID_ID3D11Device5, (void **)&a5); v->c->QueryInterface(IID_ID3D11DeviceContext4, (void **)&a4);
+    if (FAILED(a5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_ID3D11Fence, (void **)&f))) return 2;
+    a4->Wait(f, 1); busy(v); v->c->Flush();
+    for (UINT m : misc)
+    {
+        D3D11_TEXTURE2D_DESC d = desc(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, m);
+        if (FAILED(v->d->CreateTexture2D(&d, NULL, &t))) return 3;
+        /* its keyed mutex is ready to be taken with key 0 */
+        if ((m & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) && (FAILED(t->QueryInterface(IID_IDXGIKeyedMutex, (void **)&km)) || km->AcquireSync(0, 1000) != S_OK)) return 4;
+    }
+    return 0;
+}
+
 struct Pair { Dev *d; Tex *mine, *other; int bad; };
 static DWORD WINAPI both(void *arg)
 {
@@ -409,7 +448,7 @@ int main(int argc, char **argv)
     for (int i = 0; ways[i]; i++)
     {
         if (argc > 1 && strcmp(argv[1], ways[i])) continue;
-        int s = !strcmp(ways[i], "d3d10") ? stale_d3d10() : stale_of(ways[i]);
+        int s = !strcmp(ways[i], "d3d10") ? stale_d3d10() : !strcmp(ways[i], "created") ? stale_created() : stale_of(ways[i]);
         printf("%s=%d/%d\n", ways[i], s, ROUNDS);
     }
     if (argc > 1) TerminateProcess(GetCurrentProcess(), 0);
@@ -453,6 +492,18 @@ int main(int argc, char **argv)
             while (A.c->GetData(q, NULL, 0, 0) == S_FALSE) Sleep(1);
         }
         printf("nowait_after=%d\n", early >= 3);
+        early = 0;
+        /* creating an ordinary texture waits for nothing */
+        for (int i = 0; i < 10; i++)
+        {
+            D3D11_TEXTURE2D_DESC d = desc(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0); Tex *t;
+            busy(&A); A.c->End(q); A.c->Flush();
+            A.d->CreateTexture2D(&d, NULL, &t);
+            if (A.c->GetData(q, NULL, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_FALSE) early++;
+            t->Release();
+            while (A.c->GetData(q, NULL, 0, 0) == S_FALSE) Sleep(1);
+        }
+        printf("nowait_create=%d\n", early >= 3);
     }
 
     {   /* two devices, two threads: each writes its own shared texture, reads the other's, flushes */
@@ -464,11 +515,13 @@ int main(int argc, char **argv)
         printf("both=%d\n", WaitForMultipleObjects(2, th, TRUE, 60000) == WAIT_OBJECT_0);
     }
 
+    for (int i = 0; i < 2; i++)
     {   /* last: a hang here keeps the thread */
-        static Dev C; open_device(&C);
-        HANDLE th = CreateThread(NULL, 0, behind_fence, &C, 0, NULL); DWORD code = 9;
+        static Dev C[2]; open_device(&C[i]);
+        HANDLE th = CreateThread(NULL, 0, i ? create_behind_fence : behind_fence, &C[i], 0, NULL); DWORD code = 9;
         if (!WaitForSingleObject(th, 10000)) GetExitCodeThread(th, &code);
-        printf("behind_fence=%s\n", code == 2 ? "SKIP" : code ? "0" : "1");
+        printf("INFO behind a fence: %s %lu\n", i ? "create" : "flush", code);
+        printf("%s=%s\n", i ? "create_behind_fence" : "behind_fence", code == 2 ? "SKIP" : code ? "0" : "1");
     }
     printf("done=1\n");
     TerminateProcess(GetCurrentProcess(), 0);
