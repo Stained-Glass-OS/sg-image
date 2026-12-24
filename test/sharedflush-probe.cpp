@@ -345,6 +345,44 @@ static int stale_d3d9()
     return stale;
 }
 
+/* Direct3D 9Ex creates the texture while it has much queued, B draws it at once: the drawing stays.
+ * And creating an ordinary texture waits for nothing (*early of 6). */
+static int stale_d3d9_created(int *early)
+{
+    IDirect3D9Ex *d3d; IDirect3DDevice9Ex *d; IDirect3DTexture9 *big[2], *t; IDirect3DSurface9 *bs[2]; IDirect3DQuery9 *q; int stale = 0;
+    D3DPRESENT_PARAMETERS pp = { 0 };
+    pp.Windowed = TRUE; pp.SwapEffect = D3DSWAPEFFECT_DISCARD; pp.BackBufferWidth = pp.BackBufferHeight = 64; pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+    pp.hDeviceWindow = GetDesktopWindow(); *early = 0;
+    if (FAILED(Direct3DCreate9Ex(D3D_SDK_VERSION, &d3d))) return -1;
+    if (FAILED(d3d->CreateDeviceEx(0, D3DDEVTYPE_HAL, pp.hDeviceWindow, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, NULL, &d))) return -1;
+    for (int i = 0; i < 2; i++) { d->CreateTexture(BIG, BIG, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &big[i], NULL); big[i]->GetSurfaceLevel(0, &bs[i]); }
+    for (int i = 1; i <= ROUNDS; i++)
+    {
+        HANDLE h = NULL; Tex *r; ID3D11RenderTargetView *rt; float col[4] = { 0, 0, i * 10 / 255.0f, 1 };     /* blue: the first byte of A8R8G8B8 */
+        for (int k = 0; k < 2000; k++) { RECT rc = { k & 255, 0, (k & 255) + 32, 32 }; d->ColorFill(bs[0], &rc, D3DCOLOR_ARGB(255, k & 255, i, 0)); }
+        if (FAILED(d->CreateTexture(SIZE, SIZE, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &t, &h))) return -1;
+        if (FAILED(B.d->OpenSharedResource(h, IID_ID3D11Texture2D, (void **)&r))) return -1;
+        B.d->CreateRenderTargetView(r, NULL, &rt); B.c->ClearRenderTargetView(rt, col); B.c->Flush();
+        Sleep(40);      /* the drawing itself is not in question here */
+        D3D11_TEXTURE2D_DESC sd; r->GetDesc(&sd); sd.BindFlags = 0; sd.MiscFlags = 0; sd.Usage = D3D11_USAGE_STAGING; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        Tex *st; D3D11_MAPPED_SUBRESOURCE m; B.d->CreateTexture2D(&sd, NULL, &st); B.c->CopyResource(st, r);
+        if (FAILED(B.c->Map(st, 0, D3D11_MAP_READ, 0, &m))) return -1;
+        if (((BYTE *)m.pData)[100 * m.RowPitch + 400] != i * 10) stale++;
+        B.c->Unmap(st, 0); st->Release(); rt->Release(); r->Release(); t->Release();
+    }
+    d->CreateQuery(D3DQUERYTYPE_EVENT, &q);
+    for (int i = 0; i < 6; i++)
+    {
+        for (int k = 0; k < 40; k++) d->StretchRect(bs[k & 1], NULL, bs[!(k & 1)], NULL, D3DTEXF_NONE);
+        q->Issue(D3DISSUE_END); q->GetData(NULL, 0, D3DGETDATA_FLUSH);
+        d->CreateTexture(SIZE, SIZE, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &t, NULL);
+        if (q->GetData(NULL, 0, 0) == S_FALSE) (*early)++;
+        t->Release();
+        while (q->GetData(NULL, 0, D3DGETDATA_FLUSH) == S_FALSE) Sleep(1);
+    }
+    return stale;
+}
+
 /* A signals a shared fence after the write, B waits for it: no Flush needed */
 static int stale_fence()
 {
@@ -454,6 +492,7 @@ int main(int argc, char **argv)
     if (argc > 1) TerminateProcess(GetCurrentProcess(), 0);
 
     printf("d3d9=%d/%d\n", stale_d3d9(), ROUNDS);
+    { int early, s = stale_d3d9_created(&early); printf("d3d9created=%d/%d\nINFO D3D9: %d of 6 creations returned before the GPU was done\nnowait_create9=%d\n", s, ROUNDS, early, early >= 2); }
     printf("fence=%d/%d\n", stale_fence(), ROUNDS);
 
     {   /* another process reads */

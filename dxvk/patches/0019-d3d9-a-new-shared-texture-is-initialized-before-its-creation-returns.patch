@@ -1,0 +1,28 @@
+From: Stained Glass OS <ke7oxh@gmail.com>
+Subject: [PATCH] d3d9: a new shared texture is initialized before its creation returns
+
+The same race as in Direct3D 11 (0018, ledger i1801): creating a shared texture waited for its
+initial clear only if the CS thread had already recorded it. Otherwise the clear came later and wiped
+out what a second device had drawn (9 to 10 of 24 drawings lost on lavapipe, 4 to 14 on NVIDIA). The
+CS thread now records the clear first. Textures that are not shared are not waited for, as before. A
+Direct3D 9 program cannot make its queue wait for a fence, so 0018's no-hang case does not arise.
+
+---
+diff --git a/src/d3d9/d3d9_initializer.cpp b/src/d3d9/d3d9_initializer.cpp
+index 469eebf..9b0b303 100644
+--- a/src/d3d9/d3d9_initializer.cpp
++++ b/src/d3d9/d3d9_initializer.cpp
+@@ -178,6 +178,13 @@ namespace dxvk {
+     // in case the texture is used immediately on a secondary device.
+     ExecuteFlush();
+ 
++#ifndef SG_MUTANT_D3D9_SHARED_INIT_UNSYNCED
++    // Stained Glass OS (dxvk/patches/0019): the image only counts as in use once the CS
++    // thread has processed its initialization, as in D3D11 (0018). Nothing a program can
++    // call makes this device's queue wait for a fence, so the wait below always ends.
++    m_parent->InjectCsChunk(m_parent->AllocCsChunk(), true);
++#endif
++
+     m_device->waitForResource(*pResource->GetImage(), DxvkAccess::Write);
+   }
+ 

@@ -6,7 +6,8 @@
 #   - every way of writing (clear, draw, copy, update, resolve, compute, ClearView, command lists,
 #     a target that stays bound over submissions, an image opened from the other device, Direct3D 10),
 #     both kinds of handle, another process as the reader, Flush1: no stale read;
-#   - a texture drawn by a second device right after its creation keeps that drawing (0018);
+#   - a texture drawn by a second device right after its creation keeps that drawing (0018;
+#     created by Direct3D 9Ex: 0019);
 #   - an event query instead of a Flush (Direct3D 9Ex's documented way, and Direct3D 11): once it
 #     says the GPU is done, a clear of the shared texture is too; and a D3D11 fence;
 #   - a Flush with shared textures that were not written returns while the GPU still works;
@@ -20,7 +21,8 @@
 # Host test: wine-sg, Xvfb, mingw-w64 g++, Mesa's lavapipe (and a hardware driver if any).
 # Mutants (DXVK source, src/d3d11): SG_MUTANT_FLUSH_LEAVES_SHARED_WRITES,
 # SG_MUTANT_COMMAND_LIST_WRITES_UNTRACKED, SG_MUTANT_FLUSH_WAITS_BEHIND_FENCE,
-# SG_MUTANT_SHARED_INIT_UNSYNCED, SG_MUTANT_CREATE_WAITS_BEHIND_FENCE and SG_MUTANT_EVENT_BEFORE_SHARED_CLEAR (src/dxvk) each fail it.
+# SG_MUTANT_SHARED_INIT_UNSYNCED, SG_MUTANT_CREATE_WAITS_BEHIND_FENCE,
+# SG_MUTANT_D3D9_SHARED_INIT_UNSYNCED (src/d3d9) and SG_MUTANT_EVENT_BEFORE_SHARED_CLEAR (src/dxvk) each fail it.
 # SPDX-License-Identifier: AGPL-3.0-or-later
 set -u
 HERE=$(cd "$(dirname "$0")/.." && pwd)
@@ -57,7 +59,7 @@ run() {   # run NAME ICD_JSON ARCH
     case "$out" in *"FAIL device"*) echo "SKIP  $1: DXVK made no Direct3D 11 device"; return 77 ;; esac
     printf '%s\n' "$out" | grep INFO | sed "s/^INFO/INFO  $1:/"
     for k in clear draw copy copyregion update resolve compute clearuav clearview list nested stillbound keptbound \
-             otherwork twoflushes flush1 kmthandle opened query querydraw created d3d10 d3d9 fence process; do
+             otherwork twoflushes flush1 kmthandle opened query querydraw created d3d10 d3d9 d3d9created fence process; do
         r=$(printf '%s\n' "$out" | sed -n "s/^$k=//p")
         case "$r" in
         0/*) echo "PASS  $1: $k: no stale read of ${r#*/}" ;;
@@ -68,6 +70,7 @@ run() {   # run NAME ICD_JSON ARCH
     for c in "nowait_unwritten:a Flush with shared textures not written waits for nothing" \
              "nowait_after:nor does one after the writes were finished" \
              "nowait_create:creating an ordinary texture waits for nothing" \
+             "nowait_create9:nor does creating one in Direct3D 9Ex" \
              "both:two devices flushing at once do not hang" \
              "behind_fence:nor does a Flush behind a fence not signaled yet" \
              "create_behind_fence:nor does creating shared textures there"; do
