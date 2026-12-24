@@ -19,7 +19,7 @@ SG_SHELL    ?= ../sg-shell
 SG_OFFICE   ?= ../sg-office
 SG_MAIL     ?= ../sg-mail
 
-.PHONY: speech-model-deb-test image-current-test desktop-deb desktop-test keyring-test keyring-reset-test netlock-test firewall-test gtk-scale-debs gtk-scale-test surface-test boot-layout-test image-deps-test thunderbird-deb thunderbird-test thunderbird-test-mutants davmail-deb davmail-pkg davmail-test davmail-test-mutants mono-config-test mono-fork-test wpf-flow-test wpf-dpi-test wpf-print-test mono-deb gecko-deb gecko-test gtk-deb gtk-theme-test dymo-deb dymo-print-test splash boot-time-test print-test net-test fileaccess-test token-test procagent-test elevate-test elevated-test policy-test privilege-test addons speech apps apps-deb apps-test update-test repo repo-check publish lab-password compositor-deb shell-deb office-deb mail-deb all image boot-test multiuser-test d3d-test test deps sshkey staged-debs session-deb wine-deb d3d d3d-deb dcomp-test dcomp-refresh-test ctxstate-test videodecode-test d3d9-test surface-handle-test keyedmutex-test d3d12share-test d3d-patchrev upgrade-order-test clean distclean
+.PHONY: speech-model-deb-test image-current-test desktop-deb desktop-test keyring-test keyring-reset-test netlock-test firewall-test gtk-scale-debs gtk-scale-test surface-test boot-layout-test image-deps-test thunderbird-deb thunderbird-test thunderbird-test-mutants davmail-deb davmail-pkg davmail-test davmail-test-mutants mono-config-test mono-fork-test wpf-flow-test wpf-dpi-test wpf-print-test mono-deb gecko-deb gecko-test gtk-deb gtk-theme-test dymo-deb dymo-print-test splash boot-time-test print-test net-test fileaccess-test token-test procagent-test elevate-test elevated-test policy-test privilege-test addons speech apps apps-deb apps-test update-test repo repo-check publish lab-password compositor-deb shell-deb office-deb mail-deb all image boot-test multiuser-test d3d-test test deps sshkey staged-debs session-deb wine-deb d3d d3d-deb dcomp-test dcomp-refresh-test ctxstate-test videodecode-test d3d9-test surface-handle-test keyedmutex-test d3d12share-test sharedflush-test d3d-patchrev upgrade-order-test clean distclean
 
 all: image
 
@@ -333,6 +333,12 @@ keyedmutex-test: d3d
 # renderer taking Chromium's frames): dxvk/patches/0014. Host test, as above.
 d3d12share-test: d3d
 	@test/d3d12share-test.sh
+
+# What a device wrote to a texture shared without a keyed mutex is what another
+# device reads after the writer's Flush (dxvk/patches/0017: Sigil's preview was one
+# frame behind). Host test, as above.
+sharedflush-test: d3d
+	@test/sharedflush-test.sh
 
 # A new build sorts above the published one; publish refuses one that does not
 # (sg-d3d 616: a hash-only version apt took for a downgrade).

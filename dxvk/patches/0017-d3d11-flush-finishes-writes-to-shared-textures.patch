@@ -1,0 +1,567 @@
+From: Stained Glass OS <ke7oxh@gmail.com>
+Subject: [PATCH] d3d11: a Flush finishes what was written to textures shared without a keyed mutex
+
+A texture shared without a keyed mutex (D3D11_RESOURCE_MISC_SHARED, with or without an NT handle)
+has only the writer's ID3D11DeviceContext::Flush to order it: Windows' OpenSharedResource
+documentation asks for that Flush and nothing more. DXVK's Flush returns before the work is
+submitted, and the other device's Vulkan queue knows nothing of this one's, so the reader drew the
+frame before. Qt WebEngine hands its frames to Qt Quick this way: Sigil's preview was black, or one
+change behind, until something else painted (ledger i1554).
+
+An explicit Flush (Flush, Flush1, ID3D10Device::Flush) now waits for the writes to such images, and
+for nothing else. The contexts note an image where a command that writes it is recorded: clears,
+copies, updates, resolves, mip generation, video output, and the bound targets of draws and
+dispatches, which are looked at once after a change of the bindings or a submission, in the branch
+the dirty bindings already have. A deferred context hands its images to the command list, which hands
+them to the immediate context when it is executed. A Flush with nothing noted tests one empty list.
+A queue that itself waits for a fence nobody has signaled yet is not waited for: the signal may be
+the same thread's next call.
+
+A related gap, found by the same probe: an event query was signaled before a clear of a shared image
+deferred in the same submission. Direct3D 9Ex programs, which have no Flush, wait for such a query
+before another device reads the surface. Those clears now come before the event.
+
+---
+diff --git a/src/d3d11/d3d11_cmdlist.h b/src/d3d11/d3d11_cmdlist.h
+index 83456e1..a0b2328 100644
+--- a/src/d3d11/d3d11_cmdlist.h
++++ b/src/d3d11/d3d11_cmdlist.h
+@@ -43,6 +43,15 @@ namespace dxvk {
+             UINT                Subresource,
+             uint64_t            ChunkId);
+ 
++    /* Stained Glass OS (dxvk/patches/0017): images shared without a keyed mutex the list writes */
++    void AddSharedWrite(const Rc<DxvkImage>& Image) {
++      m_sharedWrites.push_back(Image);
++    }
++
++    const std::vector<Rc<DxvkImage>>& GetSharedWrites() const {
++      return m_sharedWrites;
++    }
++
+   private:
+ 
+     struct ChunkEntry {
+@@ -63,6 +72,7 @@ namespace dxvk {
+     std::vector<ChunkEntry>             m_chunks;
+     std::vector<Com<D3D11Query, false>> m_queries;
+     std::vector<TrackedResource>        m_resources;
++    std::vector<Rc<DxvkImage>>          m_sharedWrites;
+ 
+     D3DDestructionNotifier              m_destructionNotifier;
+ 
+diff --git a/src/d3d11/d3d11_context.cpp b/src/d3d11/d3d11_context.cpp
+index 487bcf5..9d2d626 100644
+--- a/src/d3d11/d3d11_context.cpp
++++ b/src/d3d11/d3d11_context.cpp
+@@ -454,6 +454,7 @@ namespace dxvk {
+     DxvkAttachment attachment = {};
+     attachment.view = rtv->GetImageView();
+     attachment.shadow = rtv->GetBufferView();
++    TrackSharedWrite(attachment.view);
+ 
+     EmitCs([
+       cClearValue = ConvertColorValue(ColorRGBA, attachment.view->formatInfo()),
+@@ -568,6 +569,7 @@ namespace dxvk {
+       }
+     } else {
+       Rc<DxvkImageView> imageView = uav->GetImageView();
++      TrackSharedWrite(imageView);
+ 
+       // If the clear value is zero, we can use the original view regardless of
+       // the format since the bit pattern will not change in any supported format.
+@@ -650,6 +652,8 @@ namespace dxvk {
+           cClearValue.color);
+       });
+     } else {
++      TrackSharedWrite(imgView);
++
+       EmitCs([
+         cClearValue = clearValue,
+         cDstView    = std::move(imgView)
+@@ -700,6 +704,7 @@ namespace dxvk {
+ 
+     DxvkAttachment attachment = {};
+     attachment.view = dsv->GetImageView();
++    TrackSharedWrite(attachment.view);
+ 
+     EmitCs([
+       cClearValue = clearValue,
+@@ -818,6 +823,8 @@ namespace dxvk {
+ 
+     AddCost(GpuCostEstimate::Transfer);
+ 
++    TrackSharedWrite(view->GetImageView());
++
+     EmitCs([cDstImageView = view->GetImageView()]
+     (DxvkContext* ctx) {
+       ctx->generateMipmaps(cDstImageView, VK_FILTER_LINEAR);
+@@ -895,6 +902,8 @@ namespace dxvk {
+       srcSubresource.mipLevel,
+       srcSubresource.arrayLayer, 1 };
+ 
++    TrackSharedWrite(dstTextureInfo->GetImage());
++
+     if (srcDesc.SampleDesc.Count == 1 || m_parent->GetOptions()->disableMsaa) {
+       EmitCs([
+         cDstImage  = dstTextureInfo->GetImage(),
+@@ -2182,6 +2191,7 @@ namespace dxvk {
+ 
+       if (m_state.uav.views[StartSlot + i] != uav) {
+         m_state.uav.views[StartSlot + i] = uav;
++        m_sharedWriteScan |= ScanCompute;
+         m_state.uav.mask.set(StartSlot + i, uav != nullptr);
+ 
+         if (!DirtyComputeUnorderedAccessView(StartSlot + i, !uav))
+@@ -3259,6 +3269,9 @@ namespace dxvk {
+ 
+   template<typename ContextType>
+   void D3D11CommonContext<ContextType>::ApplyDirtyGraphicsBindings() {
++    if (m_sharedWriteScan & ScanGraphics)
++      TrackSharedGraphicsWrites();
++
+     auto dirtyMask = m_state.lazy.shadersDirty & m_state.lazy.shadersUsed;
+     dirtyMask.clr(D3D11ShaderType::eCompute);
+ 
+@@ -3288,6 +3301,12 @@ namespace dxvk {
+ 
+   template<typename ContextType>
+   void D3D11CommonContext<ContextType>::ApplyDirtyComputeBindings() {
++    if (m_sharedWriteScan & ScanCompute)
++      TrackSharedComputeWrites();
++
++    if (!m_state.lazy.shadersDirty.test(D3D11ShaderType::eCompute))
++      return;
++
+     D3D11ShaderType stage = D3D11ShaderType::eCompute;
+ 
+     auto& boundMask = m_state.lazy.bindingsUsed[stage];
+@@ -3682,6 +3701,8 @@ namespace dxvk {
+ 
+   template<typename ContextType>
+   void D3D11CommonContext<ContextType>::BindFramebuffer() {
++    m_sharedWriteScan |= ScanGraphics;
++
+     DxvkDepthBiasRepresentation depthBiasRepresentation =
+       { VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT,
+         m_device->features().extDepthBiasControl.depthBiasExact };
+@@ -4052,6 +4073,8 @@ namespace dxvk {
+     if (View->info().viewType == VK_IMAGE_VIEW_TYPE_3D)
+       return;
+ 
++    TrackSharedWrite(View);
++
+     // Convert clear value
+     auto clearValue = ConvertColorValue(Color, View->formatInfo());
+ 
+@@ -4297,6 +4320,8 @@ namespace dxvk {
+     VkExtent3D dstExtent = util::computeBlockExtent(blockCount, dstFormatInfo->blockSize);
+     dstExtent = util::snapExtent3D(DstOffset, dstExtent, dstMipExtent);
+ 
++    TrackSharedWrite(pDstTexture->GetImage());
++
+     // It is possible for any of the given images to be a staging image with
+     // no actual image, so we need to account for all possibilities here.
+     bool dstIsImage = pDstTexture->HasImage();
+@@ -4821,7 +4846,8 @@ namespace dxvk {
+ 
+   template<typename ContextType>
+   bool D3D11CommonContext<ContextType>::HasDirtyComputeBindings() {
+-    return m_state.lazy.shadersDirty.test(D3D11ShaderType::eCompute);
++    return m_state.lazy.shadersDirty.test(D3D11ShaderType::eCompute)
++        || (m_sharedWriteScan & ScanCompute);
+   }
+ 
+ 
+@@ -4830,7 +4856,59 @@ namespace dxvk {
+     return (m_state.lazy.shadersDirty & m_state.lazy.shadersUsed).any(
+       D3D11ShaderType::eVertex, D3D11ShaderType::eGeometry,
+       D3D11ShaderType::eHull,   D3D11ShaderType::eDomain,
+-      D3D11ShaderType::ePixel);
++      D3D11ShaderType::ePixel) || (m_sharedWriteScan & ScanGraphics);
++  }
++
++
++  template<typename ContextType>
++  void D3D11CommonContext<ContextType>::AddSharedWrite(const Rc<DxvkImage>& Image) {
++#ifndef SG_MUTANT_FLUSH_LEAVES_SHARED_WRITES
++    // A keyed mutex orders its image itself (ReleaseSync)
++    if (Image->getKeyedMutex() != nullptr)
++      return;
++
++    for (auto& entry : m_sharedWrites) {
++      if (entry.image == Image) {
++        entry.flushSeq = 0u;
++        return;
++      }
++    }
++
++    m_sharedWrites.push_back({ Image, 0u });
++#endif
++  }
++
++
++  /* The targets draws and dispatches write are looked at once after each change of the
++   * bindings and each submission, not for every draw: the flag shares the branch of the
++   * dirty bindings. */
++  template<typename ContextType>
++  void D3D11CommonContext<ContextType>::TrackSharedGraphicsWrites() {
++    m_sharedWriteScan &= ~ScanGraphics;
++
++    for (uint32_t i = 0; i < m_state.om.maxRtv && i < m_state.om.rtvs.size(); i++) {
++      if (m_state.om.rtvs[i] != nullptr)
++        TrackSharedWrite(m_state.om.rtvs[i]->GetImageView());
++    }
++
++    if (m_state.om.dsv != nullptr)
++      TrackSharedWrite(m_state.om.dsv->GetImageView());
++
++    for (uint32_t i = m_state.om.minUav; i < m_state.om.maxUav; i++) {
++      if (m_state.om.uavs[i] != nullptr)
++        TrackSharedWrite(m_state.om.uavs[i]->GetImageView());
++    }
++  }
++
++
++  template<typename ContextType>
++  void D3D11CommonContext<ContextType>::TrackSharedComputeWrites() {
++    m_sharedWriteScan &= ~ScanCompute;
++
++    for (int32_t i = m_state.uav.mask.findNext(0); i >= 0; i = m_state.uav.mask.findNext(i + 1)) {
++      if (m_state.uav.views[i] != nullptr)
++        TrackSharedWrite(m_state.uav.views[i]->GetImageView());
++    }
+   }
+ 
+ 
+@@ -5074,6 +5152,8 @@ namespace dxvk {
+ 
+   template<typename ContextType>
+   void D3D11CommonContext<ContextType>::RestoreCommandListState() {
++    m_sharedWriteScan = ScanGraphics | ScanCompute;
++
+     BindFramebuffer();
+ 
+     BindShader<D3D11ShaderType::eVertex>(GetCommonShader(m_state.vs.ptr()));
+@@ -5409,6 +5489,7 @@ namespace dxvk {
+ 
+           if (m_state.om.uavs[i] != uav) {
+             m_state.om.uavs[i] = uav;
++            m_sharedWriteScan |= ScanGraphics;
+ 
+             if (!DirtyGraphicsUnorderedAccessView(i))
+               BindUnorderedAccessView(D3D11ShaderType::ePixel, i, uav);
+@@ -5458,6 +5539,8 @@ namespace dxvk {
+     const VkImageSubresourceLayers&         DstLayers,
+     const Rc<DxvkImage>&                    SrcImage,
+     const VkImageSubresourceLayers&         SrcLayers) {
++    TrackSharedWrite(DstImage);
++
+     EmitCs([
+       cDstImage = DstImage,
+       cDstLayers = DstLayers,
+@@ -5691,6 +5774,8 @@ namespace dxvk {
+       pDstSubresource->arrayLayer, pDstTexture->Desc()->MipLevels);
+ 
+     if (dstIsImage) {
++      TrackSharedWrite(pDstTexture->GetImage());
++
+       EmitCs([
+         cDstImage         = pDstTexture->GetImage(),
+         cDstLayers        = vk::makeSubresourceLayers(*pDstSubresource),
+diff --git a/src/d3d11/d3d11_context.h b/src/d3d11/d3d11_context.h
+index 666ae13..e67e5e7 100644
+--- a/src/d3d11/d3d11_context.h
++++ b/src/d3d11/d3d11_context.h
+@@ -1031,6 +1031,38 @@ namespace dxvk {
+ 
+     bool HasDirtyGraphicsBindings();
+ 
++    /* Stained Glass OS (dxvk/patches/0017): images shared without a keyed mutex that
++     * commands recorded in this context write. The immediate context's explicit Flush
++     * finishes these writes; a deferred context hands them to its command list. */
++    struct SharedWrite {
++      Rc<DxvkImage> image;
++      uint64_t      flushSeq = 0u;  // chunk that submits the writes, 0 while they may still be recorded
++    };
++
++    enum SharedWriteScan : uint32_t {
++      ScanGraphics = 1u,
++      ScanCompute  = 2u,
++    };
++
++    std::vector<SharedWrite> m_sharedWrites;
++    uint32_t                 m_sharedWriteScan = ScanGraphics | ScanCompute;
++
++    void AddSharedWrite(const Rc<DxvkImage>& Image);
++
++    void TrackSharedWrite(const Rc<DxvkImage>& Image) {
++      if (Image != nullptr && unlikely(Image->info().shared))
++        AddSharedWrite(Image);
++    }
++
++    void TrackSharedWrite(const Rc<DxvkImageView>& View) {
++      if (View != nullptr && unlikely(View->image()->info().shared))
++        AddSharedWrite(View->image());
++    }
++
++    void TrackSharedGraphicsWrites();
++
++    void TrackSharedComputeWrites();
++
+     void ResetCommandListState();
+ 
+     void ResetContextState();
+diff --git a/src/d3d11/d3d11_context_def.cpp b/src/d3d11/d3d11_context_def.cpp
+index d58774c..939d7d0 100644
+--- a/src/d3d11/d3d11_context_def.cpp
++++ b/src/d3d11/d3d11_context_def.cpp
+@@ -160,6 +160,9 @@ namespace dxvk {
+     // current command list and deal with context state
+     auto commandList = static_cast<D3D11CommandList*>(pCommandList);
+     m_chunkId = m_commandList->AddCommandList(commandList);
++
++    for (const auto& image : commandList->GetSharedWrites())
++      AddSharedWrite(image);
+     
+     // Restore deferred context state
+     if (RestoreContextState)
+@@ -184,6 +187,14 @@ namespace dxvk {
+ 
+     // Make sure all commands are visible to the command list
+     FlushCsChunk();
++
++    // The immediate context's Flush finishes the list's writes to shared images
++#ifndef SG_MUTANT_COMMAND_LIST_WRITES_UNTRACKED
++    for (const auto& entry : m_sharedWrites)
++      m_commandList->AddSharedWrite(entry.image);
++#endif
++
++    m_sharedWrites.clear();
+     
+     if (ppCommandList)
+       *ppCommandList = m_commandList.ref();
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 2120f71..12d5dd6 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -220,6 +220,20 @@ namespace dxvk {
+       ctx->waitFence(cFence, cValue);
+     });
+ 
++    // Remember the highest value for each fence, see FinishSharedWrites
++    for (auto& wait : m_queuedFenceWaits) {
++      if (wait.fence == fence->GetFence()) {
++        wait.value = std::max<uint64_t>(wait.value, Value);
++        return S_OK;
++      }
++    }
++
++    if (m_queuedFenceWaits.size() >= 16u) {
++      m_queuedFenceWaits.erase(std::remove_if(m_queuedFenceWaits.begin(), m_queuedFenceWaits.end(),
++        [] (const DxvkFenceValuePair& w) { return w.fence->getValue() >= w.value; }), m_queuedFenceWaits.end());
++    }
++
++    m_queuedFenceWaits.emplace_back(fence->GetFence(), Value);
+     return S_OK;
+   }
+ 
+@@ -265,6 +279,9 @@ namespace dxvk {
+       return csSeqNum;
+     });
+ 
++    for (const auto& image : commandList->GetSharedWrites())
++      AddSharedWrite(image);
++
+     // Restore the immediate context's state
+     if (RestoreContextState)
+       RestoreCommandListState();
+@@ -706,6 +723,8 @@ namespace dxvk {
+ 
+     auto subresourceLayout = pResource->GetSubresourceLayout(formatInfo->aspectMask, Subresource);
+ 
++    TrackSharedWrite(pResource->GetImage());
++
+     // Update dirty region one aspect at a time, due to
+     // how the data is laid out in the staging buffer.
+     for (uint32_t i = 0; i < pResource->GetPlaneCount(); i++) {
+@@ -1137,6 +1156,11 @@ namespace dxvk {
+     m_flushSeqNum = m_csSeqNum;
+     m_flushTracker.notifyFlush(m_flushSeqNum, submissionId);
+ 
++    // A weak hint may flush in the middle of a call, before the command
++    // whose write was just tracked is recorded: that write stays open.
++    if (unlikely(!m_sharedWrites.empty()) && FlushType != GpuFlushType::ImplicitWeakHint)
++      SealSharedWrites();
++
+     // If necessary, block calling thread until the
+     // Vulkan queue submission is performed.
+     if (synchronizeSubmission)
+@@ -1219,13 +1243,79 @@ namespace dxvk {
+     // If we're in tiler mode and a render pass hasn't been resolved yet,
+     // ignore explicit flushes. This is a very dirty heuristic to work
+     // around some Unity Engine performance issues.
+-    if (m_hasPendingUnresolvedPass && !m_parent->Is11on12Device())
++    if (m_hasPendingUnresolvedPass && !m_parent->Is11on12Device() && m_sharedWrites.empty())
+       return;
+ 
+     if (unlikely(m_device->debugFlags().test(DxvkDebugFlag::Capture)))
+       m_flushReason = "Explicit Flush";
+ 
+     ExecuteFlush(GpuFlushType::ExplicitFlush, hEvent, true);
++
++    if (unlikely(!m_sharedWrites.empty()))
++      FinishSharedWrites();
++  }
++
++
++  /* Stained Glass OS (dxvk/patches/0017): a texture shared without a keyed mutex has only the
++   * writer's Flush to order it: on Windows, another device that uses the texture after that
++   * Flush sees what was written before it. The other device's Vulkan queue knows nothing of
++   * this one's, so the explicit Flush waits for the writes to such images, and only for them.
++   *
++   * The contexts note each such image where a command that writes it is recorded
++   * (TrackSharedWrite); a Flush with nothing noted costs one test of an empty list. */
++  void D3D11ImmediateContext::SealSharedWrites() {
++    // Everything noted so far is in the submission that was just queued
++    // (m_csSeqNum); images whose writes are done are let go, so that a
++    // program that never calls Flush does not keep them alive.
++    uint64_t executed = m_csThread.lastSequenceNumber();
++
++    for (size_t i = 0; i < m_sharedWrites.size(); ) {
++      auto& entry = m_sharedWrites[i];
++
++      if (entry.flushSeq && entry.flushSeq <= executed && !entry.image->isInUse(DxvkAccess::Write)) {
++        std::swap(entry, m_sharedWrites.back());
++        m_sharedWrites.pop_back();
++        continue;
++      }
++
++      if (!entry.flushSeq)
++        entry.flushSeq = m_csSeqNum;
++
++      i++;
++    }
++
++    // Draws to targets that stay bound must be noted again
++    m_sharedWriteScan = ScanGraphics | ScanCompute;
++  }
++
++
++  void D3D11ImmediateContext::FinishSharedWrites() {
++    // On 11on12 the queue belongs to D3D12, whose waits are not known here
++    if (m_parent->Is11on12Device())
++      return;
++
++#ifndef SG_MUTANT_FLUSH_WAITS_BEHIND_FENCE
++    // If this queue itself waits for a fence nobody has signaled yet, the
++    // signal may be this thread's next call on another device: Windows'
++    // Flush returns. The writes stay noted for the next Flush.
++    while (!m_queuedFenceWaits.empty()) {
++      auto& wait = m_queuedFenceWaits.back();
++
++      if (wait.fence->getValue() < wait.value)
++        return;
++
++      m_queuedFenceWaits.pop_back();
++    }
++#endif
++
++    for (const auto& entry : m_sharedWrites) {
++      // The image counts as used once its commands went through the CS thread
++      SynchronizeCsThread(entry.flushSeq ? entry.flushSeq : m_csSeqNum);
++      m_device->waitForResource(*entry.image, DxvkAccess::Write);
++    }
++
++    m_sharedWrites.clear();
++    m_sharedWriteScan = ScanGraphics | ScanCompute;
+   }
+ 
+ 
+diff --git a/src/d3d11/d3d11_context_imm.h b/src/d3d11/d3d11_context_imm.h
+index 3ed624f..6f57d21 100644
+--- a/src/d3d11/d3d11_context_imm.h
++++ b/src/d3d11/d3d11_context_imm.h
+@@ -144,6 +144,8 @@ namespace dxvk {
+ 
+     bool                    m_hasPendingUnresolvedPass = false;
+ 
++    std::vector<DxvkFenceValuePair> m_queuedFenceWaits;
++
+     HRESULT MapBuffer(
+             D3D11Buffer*                pResource,
+             D3D11_MAP                   MapType,
+@@ -177,6 +179,11 @@ namespace dxvk {
+       const void*                       pSrcData,
+             UINT                        CopyFlags);
+ 
++    /* Stained Glass OS (dxvk/patches/0017): see d3d11_context_imm.cpp */
++    void SealSharedWrites();
++
++    void FinishSharedWrites();
++
+     void SynchronizeDevice();
+ 
+     void EndFrame(
+diff --git a/src/d3d11/d3d11_video.cpp b/src/d3d11/d3d11_video.cpp
+index e50c85b..c92bc82 100644
+--- a/src/d3d11/d3d11_video.cpp
++++ b/src/d3d11/d3d11_video.cpp
+@@ -1400,6 +1400,8 @@ namespace dxvk {
+     m_dstSizeFact[0] = (float) viewExtent.width  / (float) firstExtent.width;
+     m_dstSizeFact[1] = (float) viewExtent.height / (float) firstExtent.height;
+ 
++    m_ctx->TrackSharedWrite(View);
++
+     m_ctx->EmitCs([
+       cView   = std::move(View)
+     ] (DxvkContext* ctx) {
+diff --git a/src/d3d11/d3d11_video_decoder.cpp b/src/d3d11/d3d11_video_decoder.cpp
+index c92569b..6413523 100644
+--- a/src/d3d11/d3d11_video_decoder.cpp
++++ b/src/d3d11/d3d11_video_decoder.cpp
+@@ -107,8 +107,11 @@ namespace dxvk {
+         ctx->signalFence(cCopyFence, cCopyValue);
+       });
+ 
+-      /* the next decode waits for this copy: it must reach the GPU */
+-      m_context->Flush();
++      /* the next decode waits for this copy: it must reach the GPU (a submission only: the
++       * program's own Flush finishes writes to shared images) */
++      D3D10DeviceLock lock = m_context->LockContext();
++      m_context->TrackSharedWrite(m_view->GetImage());
++      m_context->ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, true);
+     }
+ 
+   private:
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index 8742c86..22af32f 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -3139,7 +3139,25 @@ namespace dxvk {
+ 
+   void DxvkContext::signalGpuEvent(const Rc<DxvkEvent>& event) {
+     this->endCurrentPass(true);
+-    
++
++#ifndef SG_MUTANT_EVENT_BEFORE_SHARED_CLEAR
++    /* Stained Glass OS (dxvk/patches/0017): a program that shares a texture without a keyed
++     * mutex may wait for an event query before another device reads it (Direct3D 9's way: it
++     * has no Flush). A clear of a shared image still deferred here ran after the event. */
++    bool sharedPending = false;
++
++    for (const auto& entry : m_deferredClears)
++      sharedPending |= bool(entry.imageView->image()->info().shared);
++
++    for (const auto& image : m_nonDefaultLayoutImages)
++      sharedPending |= bool(image->info().shared);
++
++    if (unlikely(sharedPending)) {
++      prepareSharedImages();
++      flushBarriers();
++    }
++#endif
++
+     Rc<DxvkGpuEvent> gpuEvent = m_common->eventPool().allocEvent();
+     event->assignGpuEvent(gpuEvent);
+ 
