@@ -1,0 +1,58 @@
+From: Stained Glass OS <ke7oxh@gmail.com>
+Subject: [PATCH] d3d9: an opened shared texture keeps its contents
+
+CreateTexture, CreateRenderTarget and CreateOffscreenPlainSurface with the handle of an existing
+shared texture open it. DXVK initialized it like a new one: a transition from the undefined layout
+and a clear, which wiped it for its maker, too (ledger i1802: every type and format, on lavapipe and
+NVIDIA). A program that draws once with Direct3D 11 and shows it through Direct3D 9, as WPF's
+D3DImage needs, showed nothing. An imported image is now left alone, as Direct3D 11 leaves it; it is
+already taken to be in its default layout. An image whose import is not possible has memory of its
+own and is still cleared, as is every new texture.
+
+---
+diff --git a/src/d3d9/d3d9_initializer.cpp b/src/d3d9/d3d9_initializer.cpp
+index 9b0b303..c8e6f4b 100644
+--- a/src/d3d9/d3d9_initializer.cpp
++++ b/src/d3d9/d3d9_initializer.cpp
+@@ -44,6 +44,20 @@ namespace dxvk {
+     if (pTexture->GetMapMode() == D3D9_COMMON_TEXTURE_MAP_MODE_NONE)
+       return;
+ 
++#ifndef SG_MUTANT_D3D9_OPEN_CLEARS
++    // Stained Glass OS (dxvk/patches/0020): a texture opened by its shared handle has
++    // its contents already, from whoever made it. The initialization cleared it, for
++    // the maker too, and began with a transition from the undefined layout, which may
++    // discard the contents by itself. DxvkImage already takes an imported image to be
++    // in its default layout, as Direct3D 11 leaves it.
++#ifdef SG_MUTANT_D3D9_NEW_NOT_CLEARED
++    if (pTexture->GetImage() != nullptr && pTexture->GetImage()->info().sharing.mode != DxvkSharedHandleMode::None)
++#else
++    if (pTexture->GetImage() != nullptr && pTexture->GetImage()->isImported())
++#endif
++      return;
++#endif
++
+     void* mapPtr = nullptr;
+ 
+     if (pTexture->Desc()->Pool != D3DPOOL_DEFAULT) {
+diff --git a/src/dxvk/dxvk_image.h b/src/dxvk/dxvk_image.h
+index fff46fe..576d498 100644
+--- a/src/dxvk/dxvk_image.h
++++ b/src/dxvk/dxvk_image.h
+@@ -651,6 +651,16 @@ namespace dxvk {
+      */
+     HANDLE sharedHandle() const;
+ 
++    /**
++     * \brief Whether the memory is another device's, opened by its shared handle
++     *
++     * Stained Glass OS (dxvk/patches/0020). Not true for an image whose
++     * handle could not be imported: that one has memory of its own.
++     */
++    bool isImported() const {
++      return m_shared && m_info.sharing.mode == DxvkSharedHandleMode::Import;
++    }
++
+     /**
+      * \brief Retrives sparse page table
+      * \returns Page table
