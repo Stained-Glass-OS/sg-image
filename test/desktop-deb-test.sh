@@ -41,6 +41,17 @@ grep -q 'previous-display-manager' "$T/ctl/postinst" && grep -q 'previous-displa
 grep -q 'dpkg-divert.*--remove' "$T/ctl/postrm" && pass "postrm removes its diversions" || fail "postrm leaves diversions"
 grep -qE 'systemctl (disable|stop|mask).*(smbd|nftables|ufw|NetworkManager|systemd-networkd)' "$T/ctl/postinst" \
     && fail "postinst turns off a service the owner set up" || pass "postinst turns off nothing the owner set up"
+# an upgrade leaves the login screen's alias alone (removing the running unit's alias made systemd
+# lose track of greetd); a machine whose alias is another display manager's gets greetd's.
+# SG_MUTANT_DM_ALIAS=1: always removed, as before -- must FAIL
+A="$T/alias"; mkdir -p "$A/etc/systemd/system" "$A/usr/lib/systemd/system"; : > "$A/usr/lib/systemd/system/greetd.service"; : > "$A/usr/lib/systemd/system/lightdm.service"
+sed -n '/display-manager.service is an alias/,/^    fi$/p' "$T/ctl/postinst" | sed "s#/etc/systemd#$A/etc/systemd#g; s#/usr/lib/systemd#$A/usr/lib/systemd#g; s#systemctl#echo#g; s#>/dev/null 2>&1##g" > "$T/alias.sh"
+[ "${SG_MUTANT_DM_ALIAS:-}" = 1 ] && sed -i 's/^    if \[ .*/    if true || [ "" != \\/' "$T/alias.sh"
+ln -s "$A/usr/lib/systemd/system/greetd.service" "$A/etc/systemd/system/display-manager.service"
+o=$(sh "$T/alias.sh"); [ -z "$o" ] && [ -L "$A/etc/systemd/system/display-manager.service" ] \
+    && pass "an upgrade leaves the running login screen's alias alone" || fail "the login screen's alias is taken away on upgrade ($o)"
+ln -sf "$A/usr/lib/systemd/system/lightdm.service" "$A/etc/systemd/system/display-manager.service"
+o=$(sh "$T/alias.sh"); case "$o" in *"enable greetd.service"*) pass "another display manager's alias becomes greetd's" ;; *) fail "greetd not enabled in place of lightdm" ;; esac
 echo "$REC" | grep -qx sg-apps && pass "the bundled Windows applications come with it (sg-apps)" || fail "sg-apps not pulled in"
 echo "$DEP" | grep -qx sg-session && dpkg-deb -f "$DEB" Depends | grep -q 'sg-session (>= 0.1.0-251)' \
     && pass "it needs the sg-session that reads profile-in-home" || fail "no versioned sg-session dependency"

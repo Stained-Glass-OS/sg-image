@@ -23,8 +23,13 @@ configure)
         printf '%s\n' "$GREETD" > /etc/X11/default-display-manager
     fi
     # display-manager.service is an alias only one unit may hold
-    rm -f /etc/systemd/system/display-manager.service
-    systemctl enable greetd.service >/dev/null 2>&1 || true
+    # (already greetd's: left alone -- taking the alias of the running unit away and
+    # back made systemd lose track of it, greetd "inactive" with its login screen running)
+    if [ "$(readlink -f /etc/systemd/system/display-manager.service 2>/dev/null)" != \
+         "$(readlink -f /usr/lib/systemd/system/greetd.service)" ]; then
+        rm -f /etc/systemd/system/display-manager.service
+        systemctl enable greetd.service >/dev/null 2>&1 || true
+    fi
     # greetd owns tty1 (vt = 1): no getty may take it at the handover from the
     # login screen to the session (see mkosi.postinst.chroot)
     systemctl mask getty@tty1.service autovt@tty1.service >/dev/null 2>&1 || true
