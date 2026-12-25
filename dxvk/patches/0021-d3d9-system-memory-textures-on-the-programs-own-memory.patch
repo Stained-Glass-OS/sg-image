@@ -1,0 +1,168 @@
+From: Stained Glass OS <ke7oxh@gmail.com>
+Subject: [PATCH] d3d9: system memory textures on the program's own memory
+
+Direct3D 9Ex takes the address of the program's memory in place of a shared handle when it creates a
+system memory texture or offscreen surface with one level; the resource then is that memory. DXVK
+took it for initial data: it copied it once and went on with memory of its own, so nothing that was
+read back into the texture reached the program, and nothing the program wrote was uploaded. WPF reads
+a D3DImage's surface into its bitmap with such a texture and never locks it: the D3DImage stayed
+empty (ledger i1803).
+
+Such a texture now uses the program's memory for locks and uploads. GetRenderTargetData and
+GetFrontBufferData copy into it before they return, as the program has no lock to wait with; other
+textures still wait at their next lock. Planar formats, and rows that are not a multiple of 4 bytes,
+where our layout is padded, are copied once as before.
+
+---
+diff --git a/src/d3d9/d3d9_common_texture.cpp b/src/d3d9/d3d9_common_texture.cpp
+index 9d5fe38..ee25901 100644
+--- a/src/d3d9/d3d9_common_texture.cpp
++++ b/src/d3d9/d3d9_common_texture.cpp
+@@ -302,7 +302,36 @@ namespace dxvk {
+   }
+ 
+ 
++  bool D3D9CommonTexture::UseProgramMemory(void* pMemory) {
++#ifdef SG_MUTANT_D3D9_PROGRAM_MEMORY_COPIED
++    return false;
++#endif
++    if (m_desc.Pool != D3DPOOL_SYSTEMMEM || CountSubresources() != 1u || m_desc.Depth != 1u
++     || m_mapping.Format == VK_FORMAT_UNDEFINED)
++      return false;
++
++    auto formatInfo = lookupFormatInfo(m_mapping.Format);
++
++    if (formatInfo->flags.test(DxvkFormatFlag::MultiPlane))
++      return false;
++
++    // The program's rows follow each other without padding, ours are aligned to 4 bytes
++    VkExtent3D blockCount = util::computeBlockCount(GetExtentMip(0), formatInfo->blockSize);
++
++    if ((blockCount.width * formatInfo->elementSize) & 3u)
++      return false;
++
++    m_programMemory = pMemory;
++    m_buffer = nullptr;
++    m_data = {};
++    return true;
++  }
++
++
+   void* D3D9CommonTexture::GetData(UINT Subresource) {
++    if (unlikely(m_programMemory != nullptr))
++      return m_programMemory;
++
+     if (unlikely(m_buffer))
+       return m_buffer->mapPtr(m_memoryOffset[Subresource]);
+ 
+diff --git a/src/d3d9/d3d9_common_texture.h b/src/d3d9/d3d9_common_texture.h
+index 5ff4c7b..356bab5 100644
+--- a/src/d3d9/d3d9_common_texture.h
++++ b/src/d3d9/d3d9_common_texture.h
+@@ -161,6 +161,20 @@ namespace dxvk {
+      */
+     void* GetData(UINT Subresource);
+ 
++    /**
++     * \brief Lets the texture live in memory of the program
++     *
++     * Stained Glass OS (dxvk/patches/0021). Direct3D 9Ex takes such a pointer in
++     * place of a shared handle, for system memory textures and surfaces with one
++     * subresource. The program reads and writes that memory without any lock.
++     * \returns \c false if the layout differs from ours; the caller copies then
++     */
++    bool UseProgramMemory(void* pMemory);
++
++    bool HasProgramMemory() const {
++      return m_programMemory != nullptr;
++    }
++
+     const Rc<DxvkBuffer>& GetBuffer();
+ 
+     DxvkBufferSlice GetBufferSlice(UINT Subresource);
+@@ -512,6 +526,7 @@ namespace dxvk {
+     Rc<DxvkImage>                 m_resolveImage;
+     Rc<DxvkBuffer>                m_buffer;
+     MemoryFileRegion              m_data = { };
++    void*                         m_programMemory = nullptr;
+ 
+     D3D9SubresourceArray<
+       uint64_t>                   m_seqs = { };
+diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+index 0932e4b..f75f7d1 100644
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -1198,6 +1198,7 @@ namespace dxvk {
+ 
+     dstTexInfo->SetNeedsReadback(dst->GetSubresource(), true);
+     TrackTextureMappingBufferSequenceNumber(dstTexInfo, dst->GetSubresource());
++    FinishProgramMemory(dstTexInfo, dst->GetSubresource());
+ 
+     return D3D_OK;
+   }
+@@ -9100,6 +9101,19 @@ namespace dxvk {
+   }
+ 
+ 
++  void D3D9DeviceEx::FinishProgramMemory(D3D9CommonTexture* pTexture, UINT Subresource) {
++    if (likely(!pTexture->HasProgramMemory()))
++      return;
++
++    const Rc<DxvkBuffer>& buffer = pTexture->GetBuffer();
++#ifndef SG_MUTANT_D3D9_PROGRAM_MEMORY_NO_WAIT
++    WaitForResource(*buffer, pTexture->GetMappingBufferSequenceNumber(Subresource), 0);
++#endif
++    std::memcpy(pTexture->GetData(Subresource), buffer->mapPtr(0), pTexture->GetMipSize(Subresource));
++    pTexture->SetNeedsReadback(Subresource, false);
++  }
++
++
+   void* D3D9DeviceEx::MapTexture(D3D9CommonTexture* pTexture, UINT Subresource) {
+     // Will only be called inside the device lock
+     void *ptr = pTexture->GetData(Subresource);
+diff --git a/src/d3d9/d3d9_device.h b/src/d3d9/d3d9_device.h
+index 2afaff3..45a811a 100644
+--- a/src/d3d9/d3d9_device.h
++++ b/src/d3d9/d3d9_device.h
+@@ -1128,6 +1128,14 @@ namespace dxvk {
+      */
+     void* MapTexture(D3D9CommonTexture* pTexture, UINT Subresource);
+ 
++    /**
++     * \brief Finishes a read-back into a texture that lives in the program's memory
++     *
++     * Stained Glass OS (dxvk/patches/0021). Does nothing for other textures: their
++     * next lock waits. The program reads its own memory without one.
++     */
++    void FinishProgramMemory(D3D9CommonTexture* pTexture, UINT Subresource);
++
+     /**
+      * \brief Moves the texture to the front of the LRU list of mapped textures
+      */
+diff --git a/src/d3d9/d3d9_initializer.cpp b/src/d3d9/d3d9_initializer.cpp
+index c8e6f4b..0144600 100644
+--- a/src/d3d9/d3d9_initializer.cpp
++++ b/src/d3d9/d3d9_initializer.cpp
+@@ -58,6 +58,10 @@ namespace dxvk {
+       return;
+ #endif
+ 
++    // Stained Glass OS (dxvk/patches/0021): the texture is the program's own memory
++    if (pInitialData != nullptr && pTexture->UseProgramMemory(pInitialData))
++      return;
++
+     void* mapPtr = nullptr;
+ 
+     if (pTexture->Desc()->Pool != D3DPOOL_DEFAULT) {
+diff --git a/src/d3d9/d3d9_swapchain.cpp b/src/d3d9/d3d9_swapchain.cpp
+index d672f11..31757e2 100644
+--- a/src/d3d9/d3d9_swapchain.cpp
++++ b/src/d3d9/d3d9_swapchain.cpp
+@@ -465,6 +465,7 @@ namespace dxvk {
+ 
+     dstTexInfo->SetNeedsReadback(dst->GetSubresource(), true);
+     m_parent->TrackTextureMappingBufferSequenceNumber(dstTexInfo, dst->GetSubresource());
++    m_parent->FinishProgramMemory(dstTexInfo, dst->GetSubresource());
+ 
+     return D3D_OK;
+   }
