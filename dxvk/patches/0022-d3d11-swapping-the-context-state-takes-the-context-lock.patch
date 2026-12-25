@@ -1,0 +1,27 @@
+From: Stained Glass OS <ke7oxh@gmail.com>
+Subject: [PATCH] d3d11: swapping the context state takes the context's lock
+
+With ID3D11Multithread protection on, every call on the immediate context holds its lock, and a
+program may hold it with Enter over several calls. SwapDeviceContextState did not take it: it reset
+and restored the whole state while another thread was using it. A program that swaps states in one
+thread and draws in another crashed at once. Direct2D swaps the state around its drawing, so programs
+that share a device with it are such programs (ledger i1794, Paint.NET). It was the only call on the
+context without the lock.
+
+---
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 421997d..1e4c030 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -774,6 +774,11 @@ namespace dxvk {
+   void STDMETHODCALLTYPE D3D11ImmediateContext::SwapDeviceContextState(
+           ID3DDeviceContextState*           pState,
+           ID3DDeviceContextState**          ppPreviousState) {
++#ifndef SG_MUTANT_SWAP_STATE_UNLOCKED
++    // Stained Glass OS (dxvk/patches/0022): like every other call that uses the context
++    D3D10DeviceLock lock = LockContext();
++#endif
++
+     InitReturnPtr(ppPreviousState);
+ 
+     if (!pState)

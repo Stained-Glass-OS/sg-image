@@ -19,7 +19,7 @@ SG_SHELL    ?= ../sg-shell
 SG_OFFICE   ?= ../sg-office
 SG_MAIL     ?= ../sg-mail
 
-.PHONY: speech-model-deb-test image-current-test desktop-deb desktop-test keyring-test keyring-reset-test netlock-test firewall-test gtk-scale-debs gtk-scale-test surface-test boot-layout-test image-deps-test thunderbird-deb thunderbird-test thunderbird-test-mutants davmail-deb davmail-pkg davmail-test davmail-test-mutants mono-config-test mono-fork-test wpf-flow-test wpf-dpi-test wpf-print-test mono-deb gecko-deb gecko-test gtk-deb gtk-theme-test dymo-deb dymo-print-test splash boot-time-test print-test net-test fileaccess-test token-test procagent-test elevate-test elevated-test policy-test privilege-test addons speech apps apps-deb apps-test update-test repo repo-check publish lab-password compositor-deb shell-deb office-deb mail-deb all image boot-test multiuser-test d3d-test test deps sshkey staged-debs session-deb wine-deb d3d d3d-deb dcomp-test dcomp-refresh-test ctxstate-test videodecode-test d3d9-test surface-handle-test keyedmutex-test d3d12share-test sharedflush-test sharedopen-test programmemory-test wpf-d3dimage-test d3d-patchrev upgrade-order-test clean distclean
+.PHONY: speech-model-deb-test image-current-test desktop-deb desktop-test keyring-test keyring-reset-test netlock-test firewall-test gtk-scale-debs gtk-scale-test surface-test boot-layout-test image-deps-test thunderbird-deb thunderbird-test thunderbird-test-mutants davmail-deb davmail-pkg davmail-test davmail-test-mutants mono-config-test mono-fork-test wpf-flow-test wpf-dpi-test wpf-print-test mono-deb gecko-deb gecko-test gtk-deb gtk-theme-test dymo-deb dymo-print-test splash boot-time-test print-test net-test fileaccess-test token-test procagent-test elevate-test elevated-test policy-test privilege-test addons speech apps apps-deb apps-test update-test repo repo-check publish lab-password compositor-deb shell-deb office-deb mail-deb all image boot-test multiuser-test d3d-test test deps sshkey staged-debs session-deb wine-deb d3d d3d-deb dcomp-test dcomp-refresh-test ctxstate-test videodecode-test d3d9-test surface-handle-test keyedmutex-test d3d12share-test sharedflush-test sharedopen-test programmemory-test wpf-d3dimage-test contextlock-test d3d-patchrev upgrade-order-test clean distclean
 
 all: image
 
@@ -354,6 +354,11 @@ programmemory-test: d3d
 # Host test; needs a Wine Mono (make mono-deb, or the installed one).
 wpf-d3dimage-test: d3d
 	@test/wpf-d3dimage-test.sh
+
+# Calls on the Direct3D 11 context wait for its lock (dxvk/patches/0022: swapping
+# the context state did not, and crashed Paint.NET). Host test, as above.
+contextlock-test: d3d
+	@test/contextlock-test.sh
 
 # A new build sorts above the published one; publish refuses one that does not
 # (sg-d3d 616: a hash-only version apt took for a downgrade).
