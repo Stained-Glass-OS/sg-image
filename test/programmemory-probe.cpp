@@ -49,6 +49,7 @@ static void check(bool texture, const Fmt &f)
     for (int i = 0; i < 8; i++)
     {
         RECT top = { 0, 0, f.w, H / 2 };
+        memset(m, 0x60 + i, size);      /* the program used its memory in between */
         busy(); d->ColorFill(rt, NULL, 0xff102030 + i * 0x181818); d->ColorFill(rt, &top, 0xffe0c0a0 - i * 0x101010);
         hr = d->GetRenderTargetData(rt, s); memcpy(got, m, size);          /* at once: no lock, no query */
         if (FAILED(hr) || !pixels(rt, f, want) || memcmp(got, want, size)) bad++;
@@ -88,13 +89,34 @@ int main()
     for (int i = 0; i < 2; i++) d->CreateRenderTarget(4096, 4096, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &big[i], NULL);
     for (const Fmt &f : fmts) { check(true, f); check(false, f); }
 
-    {   /* GetFrontBufferData: the same into the program's memory as into an ordinary surface */
-        int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN), bad = 0; DWORD *m = (DWORD *)calloc(sw * sh, 4); void *p = m; IDirect3DSurface9 *a, *b; D3DLOCKED_RECT lr; HRESULT h2;
-        d->Clear(0, NULL, D3DCLEAR_TARGET, 0xff3070b0, 1, 0); d->Present(NULL, NULL, NULL, NULL);
-        d->CreateOffscreenPlainSurface(sw, sh, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &a, (HANDLE *)&p); d->CreateOffscreenPlainSurface(sw, sh, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &b, NULL);
-        hr = d->GetFrontBufferData(0, a); DWORD *copy = (DWORD *)malloc(sw * sh * 4); memcpy(copy, m, sw * sh * 4); h2 = d->GetFrontBufferData(0, b);
-        b->LockRect(&lr, NULL, D3DLOCK_READONLY); int any = 0; for (int y = 0; y < sh; y++) for (int x = 0; x < sw; x++) { DWORD v = ((DWORD *)((BYTE *)lr.pBits + y * lr.Pitch))[x]; any += (v & 0xffffff) == 0x3070b0; bad += v != copy[y * sw + x]; } b->UnlockRect();
-        printf("front buffer=%d (%08lx %08lx, %d pixels differ, %d of the window's colour)\n", SUCCEEDED(hr) && SUCCEEDED(h2) && !bad && any, hr, h2, bad, any);
+    /* GetFrontBufferData gives the window's picture at the window's place in a surface as large as the screen, or
+     * larger: there it is the window's, twice, the program having used its memory in between; around it and
+     * past the end the program's memory stays as it was. */
+    for (int extra = 0; extra < 2; extra++)
+    {
+        int sw = GetSystemMetrics(SM_CXSCREEN) + extra * 61, sh = GetSystemMetrics(SM_CYSCREEN) + extra * 40, inside = 0, outside = 0, past = 0; size_t n = (size_t)sw * sh;
+        DWORD *m = (DWORD *)malloc((n + 4096) * 4); void *p = m; IDirect3DSurface9 *a = NULL; hr = S_OK;
+        for (size_t i = 0; i < n + 4096; i++) m[i] = 0xa5a5a5a5;
+        d->CreateOffscreenPlainSurface(sw, sh, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &a, (HANDLE *)&p);
+        for (int round = 0; a && round < 2; round++)
+        {
+            DWORD c = round ? 0x3070b0 : 0xb07030;
+            for (size_t i = 0; i < n; i++) m[i] = 0x01000193u * (DWORD)(i + round * 77);
+            d->Clear(0, NULL, D3DCLEAR_TARGET, 0xff000000 | c, 1, 0); d->Present(NULL, NULL, NULL, NULL);
+            HRESULT h = d->GetFrontBufferData(0, a); if (FAILED(h)) hr = h;
+            for (int y = 0; y < sh; y++) for (int x = 0; x < sw; x++)
+            {
+                size_t i = (size_t)y * sw + x;
+                if (x >= 40 && x < 104 && y >= 30 && y < 94) inside += (m[i] & 0xffffff) != c; else outside += m[i] != 0x01000193u * (DWORD)(i + round * 77);
+            }
+        }
+        for (size_t i = n; i < n + 4096; i++) past += m[i] != 0xa5a5a5a5;
+        const char *size = extra ? "larger than the screen" : "of the screen's size";
+        printf("%s: front buffer=%d (%08lx, %d of 8192 pixels wrong)\n", size, a && SUCCEEDED(hr) && !inside, hr, inside);
+        printf("%s: around it=%d (%d of the program's pixels changed)\n", size, a && !outside, outside);
+        printf("%s: past the end=%d (%d pixels)\n", size, a && !past, past);
+        if (a) a->Release();
+        free(m);
     }
     {   /* without an address: an ordinary texture, zero */
         IDirect3DSurface9 *s = NULL; void *none = NULL; D3DLOCKED_RECT lr = { 0 }; int o = 0; hr = d->CreateOffscreenPlainSurface(64, 64, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &s, (HANDLE *)&none);

@@ -10,7 +10,8 @@ empty (ledger i1803).
 
 Such a texture now uses the program's memory for locks and uploads. GetRenderTargetData and
 GetFrontBufferData copy into it before they return, as the program has no lock to wait with; other
-textures still wait at their next lock. Planar formats, and rows that are not a multiple of 4 bytes,
+textures still wait at their next lock. Only the area read back is copied: the front buffer's picture may
+cover part of the surface, and the rest is the program's. Planar formats, and rows that are not a multiple of 4 bytes,
 where our layout is padded, are copied once as before.
 
 ---
@@ -89,22 +90,26 @@ index 5ff4c7b..356bab5 100644
      D3D9SubresourceArray<
        uint64_t>                   m_seqs = { };
 diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
-index 0932e4b..f75f7d1 100644
+index 0932e4b..477bf15 100644
 --- a/src/d3d9/d3d9_device.cpp
 +++ b/src/d3d9/d3d9_device.cpp
 @@ -1198,6 +1198,7 @@ namespace dxvk {
  
      dstTexInfo->SetNeedsReadback(dst->GetSubresource(), true);
      TrackTextureMappingBufferSequenceNumber(dstTexInfo, dst->GetSubresource());
-+    FinishProgramMemory(dstTexInfo, dst->GetSubresource());
++    FinishProgramMemory(dstTexInfo, dst->GetSubresource(), VkOffset3D(), srcTexExtent);
  
      return D3D_OK;
    }
-@@ -9100,6 +9101,19 @@ namespace dxvk {
+@@ -9100,6 +9101,49 @@ namespace dxvk {
    }
  
  
-+  void D3D9DeviceEx::FinishProgramMemory(D3D9CommonTexture* pTexture, UINT Subresource) {
++  void D3D9DeviceEx::FinishProgramMemory(
++          D3D9CommonTexture*      pTexture,
++          UINT                    Subresource,
++          VkOffset3D              Offset,
++          VkExtent3D              Extent) {
 +    if (likely(!pTexture->HasProgramMemory()))
 +      return;
 +
@@ -112,8 +117,34 @@ index 0932e4b..f75f7d1 100644
 +#ifndef SG_MUTANT_D3D9_PROGRAM_MEMORY_NO_WAIT
 +    WaitForResource(*buffer, pTexture->GetMappingBufferSequenceNumber(Subresource), 0);
 +#endif
-+    std::memcpy(pTexture->GetData(Subresource), buffer->mapPtr(0), pTexture->GetMipSize(Subresource));
 +    pTexture->SetNeedsReadback(Subresource, false);
++
++    // One subresource, one plane, rows without padding: see UseProgramMemory
++    const DxvkFormatInfo* formatInfo = lookupFormatInfo(pTexture->GetFormatMapping().Format);
++    VkExtent3D size = pTexture->GetExtentMip(0);
++
++#ifdef SG_MUTANT_D3D9_PROGRAM_MEMORY_WHOLE
++    Offset = VkOffset3D();
++    Extent = size;
++#endif
++    int32_t left   = std::clamp(Offset.x, 0, int32_t(size.width));
++    int32_t top    = std::clamp(Offset.y, 0, int32_t(size.height));
++    int32_t right  = std::clamp(Offset.x + int32_t(Extent.width),  left, int32_t(size.width));
++    int32_t bottom = std::clamp(Offset.y + int32_t(Extent.height), top,  int32_t(size.height));
++
++    VkExtent3D blocks = util::computeBlockCount(size, formatInfo->blockSize);
++    VkOffset3D first = util::computeBlockOffset(VkOffset3D { left, top, 0 }, formatInfo->blockSize);
++    VkExtent3D count = util::computeBlockCount(
++      VkExtent3D { uint32_t(right - left), uint32_t(bottom - top), 1u }, formatInfo->blockSize);
++
++    size_t pitch = blocks.width * formatInfo->elementSize;
++    size_t start = first.y * pitch + first.x * formatInfo->elementSize;
++
++    auto dst = reinterpret_cast<char*>(pTexture->GetData(Subresource)) + start;
++    auto src = reinterpret_cast<const char*>(buffer->mapPtr(start));
++
++    for (uint32_t y = 0; y < count.height; y++)
++      std::memcpy(dst + y * pitch, src + y * pitch, count.width * formatInfo->elementSize);
 +  }
 +
 +
@@ -121,10 +152,10 @@ index 0932e4b..f75f7d1 100644
      // Will only be called inside the device lock
      void *ptr = pTexture->GetData(Subresource);
 diff --git a/src/d3d9/d3d9_device.h b/src/d3d9/d3d9_device.h
-index 2afaff3..45a811a 100644
+index 2afaff3..b40b36c 100644
 --- a/src/d3d9/d3d9_device.h
 +++ b/src/d3d9/d3d9_device.h
-@@ -1128,6 +1128,14 @@ namespace dxvk {
+@@ -1128,6 +1128,19 @@ namespace dxvk {
       */
      void* MapTexture(D3D9CommonTexture* pTexture, UINT Subresource);
  
@@ -132,9 +163,14 @@ index 2afaff3..45a811a 100644
 +     * \brief Finishes a read-back into a texture that lives in the program's memory
 +     *
 +     * Stained Glass OS (dxvk/patches/0021). Does nothing for other textures: their
-+     * next lock waits. The program reads its own memory without one.
++     * next lock waits. The program reads its own memory without one. Only the
++     * given area is copied: the rest was not read back, and is the program's.
 +     */
-+    void FinishProgramMemory(D3D9CommonTexture* pTexture, UINT Subresource);
++    void FinishProgramMemory(
++            D3D9CommonTexture*      pTexture,
++            UINT                    Subresource,
++            VkOffset3D              Offset,
++            VkExtent3D              Extent);
 +
      /**
       * \brief Moves the texture to the front of the LRU list of mapped textures
@@ -155,14 +191,33 @@ index c8e6f4b..0144600 100644
  
      if (pTexture->Desc()->Pool != D3DPOOL_DEFAULT) {
 diff --git a/src/d3d9/d3d9_swapchain.cpp b/src/d3d9/d3d9_swapchain.cpp
-index d672f11..31757e2 100644
+index d672f11..5ff134f 100644
 --- a/src/d3d9/d3d9_swapchain.cpp
 +++ b/src/d3d9/d3d9_swapchain.cpp
-@@ -465,6 +465,7 @@ namespace dxvk {
+@@ -340,6 +340,10 @@ namespace dxvk {
+ 
+     bool similar = AreFormatsSimilar(srcFormat, dstFormat);
+ 
++    // Stained Glass OS (dxvk/patches/0021): the part of the surface that gets the picture
++    VkOffset3D writtenOffset = { 0, 0, 0 };
++    VkExtent3D writtenExtent = srcImage->info().extent;
++
+     if (!similar || srcImage->info().extent != dstTexInfo->GetExtent()) {
+       DxvkImageCreateInfo blitCreateInfo;
+       blitCreateInfo.type          = VK_IMAGE_TYPE_2D;
+@@ -403,6 +407,7 @@ namespace dxvk {
+           blitInfo.dstOffsets[0].y = point.y;
+           blitInfo.dstOffsets[1].x += point.x;
+           blitInfo.dstOffsets[1].y += point.y;
++          writtenOffset = blitInfo.dstOffsets[0];
+         }
+       }
+ #endif
+@@ -465,6 +470,7 @@ namespace dxvk {
  
      dstTexInfo->SetNeedsReadback(dst->GetSubresource(), true);
      m_parent->TrackTextureMappingBufferSequenceNumber(dstTexInfo, dst->GetSubresource());
-+    m_parent->FinishProgramMemory(dstTexInfo, dst->GetSubresource());
++    m_parent->FinishProgramMemory(dstTexInfo, dst->GetSubresource(), writtenOffset, writtenExtent);
  
      return D3D_OK;
    }

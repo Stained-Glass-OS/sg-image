@@ -7,6 +7,7 @@
 #   - LockRect gives the program's address;
 #   - GetRenderTargetData (and GetFrontBufferData) have written there when they return: the program
 #     has no lock to wait with;
+#   - GetFrontBufferData writes the window's part only: what the program has around it stays;
 #   - UpdateSurface and UpdateTexture take what the program wrote there without a lock;
 #   - nothing outside is written, and nothing after the program freed it;
 #   - without an address the surface is an ordinary, zeroed one.
@@ -16,8 +17,8 @@
 #   WINE=<a current wine-sg>; SG_KM_HW_ICD=<icd json> picks the hardware driver.
 #
 # Host test: wine-sg, Xvfb, mingw-w64 g++, Mesa's lavapipe (and a hardware driver if any).
-# Mutants (DXVK source, src/d3d9): SG_MUTANT_D3D9_PROGRAM_MEMORY_COPIED (d3d9_common_texture.cpp)
-# and SG_MUTANT_D3D9_PROGRAM_MEMORY_NO_WAIT (d3d9_device.cpp) each fail it.
+# Mutants (DXVK source, src/d3d9): SG_MUTANT_D3D9_PROGRAM_MEMORY_COPIED (d3d9_common_texture.cpp),
+# SG_MUTANT_D3D9_PROGRAM_MEMORY_NO_WAIT and SG_MUTANT_D3D9_PROGRAM_MEMORY_WHOLE (d3d9_device.cpp) each fail it.
 # SPDX-License-Identifier: AGPL-3.0-or-later
 set -u
 HERE=$(cd "$(dirname "$0")/.." && pwd)
@@ -61,7 +62,9 @@ run() {   # run NAME ICD_JSON ARCH
 8 readback
 8 upload
 8 bounds
-1 front buffer
+2 front buffer
+2 around it
+2 past the end
 1 no address
 LIST
     grep -qx done=1 "$T/out" || { echo "FAIL  $1: the probe did not finish"; fail=1; }
